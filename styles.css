@@ -151,7 +151,7 @@ button {
     left: 20px;
     right: 20px;
     height: 1px;
-    background: linear-gradient(90deg, var(--border), transparent, var(--border));
+    background: linear-gradient(90deg, transparent, var(--border), transparent);
     opacity: 0.8;
 }
 
@@ -864,7 +864,6 @@ source-badge {
     user-select: none;
     display: inline;
     -webkit-touch-callout: none;
-    transition: background .3s, color .3s;
     touch-action: manipulation;
 }
 
@@ -873,9 +872,17 @@ source-badge {
     background: transparent;
     color: var(--text-content);
     cursor: text;
+}
+
+.spoiler.revealed {
     user-select: text;
-    padding: 0;
-    border-radius: 0;
+    transition: background-color .16s ease-out, color .16s ease-out;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .spoiler.revealed {
+        transition: none;
+    }
 }
 
 @media (prefers-color-scheme: dark) {
