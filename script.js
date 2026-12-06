@@ -3,11 +3,14 @@ marked.setOptions({
     gfm: true
 });
 
+let pressTimer = null;
+let startTime = 0;
 let touchStartX = 0;
 let touchStartY = 0;
 let hasMoved = false;
 
 const MOVE_THRESHOLD = 15;
+const PRESS_DURATION = 500;
 
 const bookCache = new Map();
 
@@ -2121,6 +2124,36 @@ function bindInteractiveElements(container) {
         }
     });
 
+    container.querySelectorAll('.spoiler').forEach(spoiler => {
+        if (spoiler.dataset.bound) return;
+        spoiler.dataset.bound = '1';
+
+        spoiler.addEventListener('click', revealSpoilerClick);
+
+        spoiler.addEventListener(
+            'touchstart',
+            spoilerTouchStart,
+            { passive: true }
+        );
+
+        spoiler.addEventListener(
+            'touchmove',
+            spoilerTouchMove,
+            { passive: true }
+        );
+
+        spoiler.addEventListener(
+            'touchend',
+            spoilerTouchEnd,
+            { passive: false }
+        );
+
+        spoiler.addEventListener(
+            'touchcancel',
+            spoilerTouchCancel
+        );
+    });
+
     container.querySelectorAll('.fold-header').forEach(header => {
         if (header.dataset.bound) return;
         header.dataset.bound = '1';
@@ -2158,107 +2191,89 @@ function bindInteractiveElements(container) {
     hydrateBookCards(container);
 }
 
-function initSpoilerGestures() {
-    const holdDelay = 500;
-    const tapTolerance = 10;
-    let gesture = null;
+function revealSpoilerClick(event) {
+    const target = event.currentTarget;
 
-    function getSpoiler(event) {
-        const target = event.target instanceof Element
-            ? event.target.closest('.spoiler:not(.revealed)')
-            : null;
-        return target?.closest('.comment-content, .reply-content, .input-preview')
-            ? target
-            : null;
+    if (Date.now() < Number(target.dataset.suppressClickUntil || 0)) {
+        event.preventDefault();
+        return;
     }
 
-    function stopPreview(state) {
-        clearTimeout(state.timer);
-        state.target.classList.remove('temp-show');
+    if (!target.classList.contains('revealed')) {
+        target.classList.add('revealed');
     }
+}
 
-    function cancelGesture() {
-        if (!gesture) return;
-        gesture.cancelled = true;
-        stopPreview(gesture);
-    }
+function spoilerTouchStart(event) {
+    const target = event.currentTarget;
 
-    function resetGesture() {
-        cancelGesture();
-        gesture = null;
-    }
+    if (target.classList.contains('revealed')) return;
 
-    function movedTooFar(state, touch) {
-        return Math.hypot(touch.clientX - state.x, touch.clientY - state.y) > tapTolerance;
-    }
+    startTime = Date.now();
+    hasMoved = false;
 
-    const passiveCapture = { passive: true, capture: true };
+    touchStartX = event.touches[0].clientX;
+    touchStartY = event.touches[0].clientY;
 
-    document.addEventListener('touchstart', event => {
-        if (event.touches.length !== 1) {
-            cancelGesture();
-            return;
-        }
+    clearTimeout(pressTimer);
 
-        resetGesture();
-        const target = getSpoiler(event);
-        if (!target) return;
-
-        const touch = event.touches[0];
-        const state = {
-            target,
-            id: touch.identifier,
-            x: touch.clientX,
-            y: touch.clientY,
-            startedAt: performance.now(),
-            cancelled: false
-        };
-        gesture = state;
-        state.timer = setTimeout(() => {
-            if (gesture !== state || state.cancelled || !target.getClientRects().length) return;
+    pressTimer = setTimeout(() => {
+        if (!hasMoved) {
             target.classList.add('temp-show');
-        }, holdDelay);
-    }, passiveCapture);
-
-    document.addEventListener('touchmove', event => {
-        if (!gesture || gesture.cancelled) return;
-        const touch = Array.from(event.touches).find(touch => touch.identifier === gesture.id);
-        if (!touch || movedTooFar(gesture, touch)) cancelGesture();
-    }, passiveCapture);
-
-    document.addEventListener('touchend', event => {
-        const state = gesture;
-        if (!state) return;
-        const touch = Array.from(event.changedTouches).find(touch => touch.identifier === state.id);
-        if (!touch) return;
-        if (event.cancelable) event.preventDefault();
-        const shouldReveal = !state.cancelled && !movedTooFar(state, touch) &&
-            performance.now() - state.startedAt < holdDelay && state.target.getClientRects().length;
-        resetGesture();
-        if (shouldReveal) state.target.classList.add('revealed');
-    }, { passive: false, capture: true });
-
-    document.addEventListener('touchcancel', event => {
-        const state = gesture;
-        if (state && Array.from(event.changedTouches).some(touch => touch.identifier === state.id)) {
-            resetGesture();
         }
-    }, passiveCapture);
+    }, PRESS_DURATION);
+}
 
-    document.addEventListener('contextmenu', event => {
-        if (gesture && getSpoiler(event) === gesture.target) event.preventDefault();
-    });
+function spoilerTouchMove(event) {
+    const target = event.currentTarget;
 
-    window.addEventListener('blur', resetGesture);
-    document.addEventListener('visibilitychange', () => {
-        if (document.hidden) resetGesture();
-    });
+    const deltaX = Math.abs(
+        event.touches[0].clientX - touchStartX
+    );
 
-    document.addEventListener('click', event => {
-        if (!event.defaultPrevented && event.button === 0) {
-            getSpoiler(event)?.classList.add('revealed');
+    const deltaY = Math.abs(
+        event.touches[0].clientY - touchStartY
+    );
+
+    if (deltaX > MOVE_THRESHOLD || deltaY > MOVE_THRESHOLD) {
+        hasMoved = true;
+
+        clearTimeout(pressTimer);
+        pressTimer = null;
+
+        target.classList.remove('temp-show');
+    }
+}
+
+function spoilerTouchEnd(event) {
+    const target = event.currentTarget;
+
+    clearTimeout(pressTimer);
+    pressTimer = null;
+
+    target.classList.remove('temp-show');
+
+    if (target.classList.contains('revealed')) return;
+
+    const duration = Date.now() - startTime;
+
+    target.dataset.suppressClickUntil = String(Date.now() + 700);
+
+    if (!hasMoved) {
+        event.preventDefault();
+
+        if (duration < PRESS_DURATION) {
+            target.classList.add('revealed');
         }
-    });
+    }
+}
+
+function spoilerTouchCancel(event) {
+    clearTimeout(pressTimer);
+    pressTimer = null;
+
+    event.currentTarget.classList.remove('temp-show');
+    hasMoved = true;
 }
 
 function toggleFold(header) {
@@ -2454,6 +2469,7 @@ function initImageViewer() {
 
     document.addEventListener('click', event => {
         if (activeImageViewer || event.defaultPrevented || event.button !== 0) return;
+
         const path = event.composedPath ? event.composedPath() : [event.target];
         const target = path.find(node => node instanceof Element && node.tagName === 'IMG');
 
@@ -2506,6 +2522,10 @@ document.addEventListener(
     'touchcancel',
     () => {
         hasMoved = true;
+
+        clearTimeout(pressTimer);
+
+        pressTimer = null;
     },
     { passive: true }
 );
@@ -2566,7 +2586,6 @@ function initComments(config) {
 
 
         initFabMenu();
-        initSpoilerGestures();
         initImageViewer();
         initInputPanel();
 
