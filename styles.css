@@ -856,7 +856,8 @@ source-badge {
 }
 
 .spoiler {
-    background: #000;
+    --spoiler-mask: #000;
+    background-color: var(--spoiler-mask);
     color: transparent;
     padding: 0 1px;
     border-radius: 2px;
@@ -869,30 +870,26 @@ source-badge {
 
 .spoiler.revealed,
 .spoiler.temp-show {
-    background: transparent;
+    background-color: transparent;
     color: var(--text-content);
     cursor: text;
+    transition: background-color .32s ease-in-out, color .24s ease-out .08s;
 }
 
 .spoiler.revealed {
     user-select: text;
-    transition: background-color .16s ease-out, color .16s ease-out;
 }
 
 @media (prefers-reduced-motion: reduce) {
-    .spoiler.revealed {
+    .spoiler.revealed,
+    .spoiler.temp-show {
         transition: none;
     }
 }
 
 @media (prefers-color-scheme: dark) {
     .spoiler {
-        background: #c0c0c0;
-    }
-
-    .spoiler.revealed,
-    .spoiler.temp-show {
-        background: transparent;
+        --spoiler-mask: #c0c0c0;
     }
 }
 
