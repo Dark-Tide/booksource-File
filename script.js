@@ -2417,15 +2417,31 @@ function toggleRepliesTouchEnd(event) {
     }
 }
 
+let activeImageViewer = null;
+
 function showImageViewer(target) {
+    if (activeImageViewer) return;
+
+    const src = target.currentSrc || target.getAttribute('src');
+    if (!src) return;
+
     if (!window.Viewer) {
         showToast('图片查看组件尚未加载', 'error');
         return;
     }
 
-    const viewer = new Viewer(target, {
+    const source = document.createElement('img');
+    source.src = src;
+    source.alt = target.alt || '';
+
+    const viewer = new window.Viewer(source, {
         navbar: false,
         title: false,
+        keyboard: false,
+        backdrop: 'static',
+        toggleOnDblclick: false,
+        movable: true,
+        zoomOnTouch: true,
 
         toolbar: {
             zoomIn: 1,
@@ -2438,75 +2454,32 @@ function showImageViewer(target) {
             flipVertical: 1
         },
 
-        keyboard: false,
-
         hidden() {
             viewer.destroy();
+            if (activeImageViewer === viewer) activeImageViewer = null;
         }
     });
 
+    activeImageViewer = viewer;
     viewer.show();
 }
 
 function initImageViewer() {
+    const excluded = '.avatar-frame, .reply-avatar-frame, .book-card, .viewer-container';
+
     document.addEventListener('click', event => {
-        const path = event.composedPath
-            ? event.composedPath()
-            : [event.target];
+        if (activeImageViewer || event.defaultPrevented || event.button !== 0) return;
 
-        const target = path.find(node => {
-            return node instanceof Element &&
-                node.tagName === 'IMG';
-        });
+        const path = event.composedPath ? event.composedPath() : [event.target];
+        const target = path.find(node => node instanceof Element && node.tagName === 'IMG');
 
-        if (!target) return;
+        if (!target || target.closest(excluded) ||
+            path.some(node => node instanceof Element && node.matches(excluded))) return;
 
-        const insideViewerOrCard = path.some(node => {
-            return node instanceof Element &&
-                node.matches(
-                    '.avatar-frame, ' +
-                    '.reply-avatar-frame, ' +
-                    '.book-card, ' +
-                    '.viewer-container'
-                );
-        });
+        if (target === getUIElement('coverImage') &&
+            !getUIElement('coverBox')?.classList.contains('expanded')) return;
 
-        if (insideViewerOrCard) return;
-
-        if (
-            target.closest(
-                '.avatar-frame, ' +
-                '.reply-avatar-frame, ' +
-                '.book-card, ' +
-                '.viewer-container'
-            )
-        ) {
-            return;
-        }
-
-        const coverBox = getUIElement('coverBox');
-        const coverImage = getUIElement('coverImage');
-        if (coverBox && coverImage &&
-            target === coverImage &&
-            !coverBox.classList.contains('expanded')
-        ) {
-            return;
-        }
-
-        const inBadge = path.some(node => {
-            return node instanceof Element &&
-                node.tagName === 'SOURCE-BADGE';
-        });
-
-        if (inBadge) {
-            const copy = document.createElement('img');
-            copy.src = target.currentSrc || target.src;
-            copy.alt = target.alt || '';
-
-            showImageViewer(copy);
-        } else {
-            showImageViewer(target);
-        }
+        showImageViewer(target);
     });
 }
 
