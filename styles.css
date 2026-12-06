@@ -1229,10 +1229,6 @@ source-badge {
     font-weight: 500;
 }
 
-.book-stat-item.adult-content-warning .book-stat-icon {
-    color: var(--danger);
-}
-
 .reply-item .book-stats {
     font-size: 11px;
 }
