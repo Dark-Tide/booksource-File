@@ -1,37 +1,18 @@
-marked.setOptions({
-    breaks: true,
-    gfm: true
-});
-
-let pressTimer = null;
-let startTime = 0;
-let touchStartX = 0;
-let touchStartY = 0;
-let hasMoved = false;
-
 const MOVE_THRESHOLD = 15;
 const PRESS_DURATION = 500;
-
 const bookCache = new Map();
-
-const replyAnimations = new WeakMap();
+const activeBadges = new Set();
+const badgeFits = new Set();
+let badgeFrame = 0;
+let review = null;
 
 let globalConfig = {};
 let currentUserId = null;
 let displayedComments = [];
 
-let currentInputMode = null;
-let currentCommentId = null;
-let currentReplyToName = null;
+let editor = null;
 
-let renderVersion = 0;
-let reviewVersion = 0;
-let previewVersion = 0;
 let uiInitialized = false;
-
-let currentPage = 0;
-let totalPages = 0;
-let isLoadingMore = false;
 
 const BADGE_OPTIONS = {
     baseFontSize: 14,
@@ -118,12 +99,9 @@ function formatNumber(value) {
         : number.toLocaleString();
 }
 
+let nextControlId = 0;
 function makeId(prefix) {
-    return (
-        prefix + '_' +
-        Date.now().toString(36) + '_' +
-        Math.random().toString(36).slice(2, 10)
-    );
+    return `comment-ui-${prefix}-${++nextControlId}`;
 }
 
 function safeImageUrl(value, baseUrl = globalConfig.baseUrl) {
@@ -205,8 +183,8 @@ async function requestJSON(url, options = {}) {
 
     if (!response.ok) {
         throw new Error(
-            result.message ||
-            result.error ||
+            result?.message ||
+            result?.error ||
             `请求失败（HTTP ${response.status}）`
         );
     }
@@ -258,23 +236,20 @@ function showToast(message, type = 'info', duration = 3000) {
     toast.addEventListener('click', close);
 }
 
-async function refreshReview() {
-    currentPage = 0;
-    displayedComments = [];
-    getUIElement('commentsList').innerHTML = '<div class="loading">加载中,请等待片刻...</div>';
-
-    return getReview(
-        globalConfig.baseUrl,
-        globalConfig.bookName,
-        globalConfig.chapterName,
-        globalConfig.bookId,
-        globalConfig.chapterId,
-        globalConfig.detailUrl,
-        globalConfig.coverUrl,
-        globalConfig.userToken,
-        true
-    );
+function scheduleAllBadges() {
+    activeBadges.forEach(badge => badge.scheduleFit());
 }
+
+const badgeBySource = new WeakMap();
+const badgeObserver = typeof ResizeObserver === 'function'
+    ? new ResizeObserver(entries => {
+        for (const { target } of entries) badgeBySource.get(target)?.scheduleFit();
+    })
+    : null;
+
+window.addEventListener('resize', scheduleAllBadges, { passive: true });
+document.fonts?.ready.then(scheduleAllBadges);
+document.fonts?.addEventListener?.('loadingdone', scheduleAllBadges);
 
 class SourceBadge extends HTMLElement {
     constructor() {
@@ -282,67 +257,21 @@ class SourceBadge extends HTMLElement {
 
         this.attachShadow({ mode: 'open' });
 
-        this._built = false;
-        this._frame = 0;
-        this._observer = null;
-        this._mutationObserver = null;
-        this._fallbackTimer = null;
-
         this._scheduleBound = () => this.scheduleFit();
     }
 
     connectedCallback() {
-        if (!this._built) {
-            this._built = true;
-            this.build();
-        }
-
-        this.startObservers();
+        if (!this._source) this.build();
+        activeBadges.add(this);
+        badgeBySource.set(this._source, this);
+        badgeObserver?.observe(this._source);
         this.scheduleFit();
-
-        if (document.fonts) {
-            document.fonts.ready.then(() => {
-                if (this.isConnected) {
-                    this.scheduleFit();
-                }
-            });
-
-            if (document.fonts.addEventListener) {
-                document.fonts.addEventListener(
-                    'loadingdone',
-                    this._scheduleBound
-                );
-            }
-        }
-
-        window.addEventListener(
-            'resize',
-            this._scheduleBound,
-            { passive: true }
-        );
     }
 
     disconnectedCallback() {
-        this._observer?.disconnect();
-        this._mutationObserver?.disconnect();
-
-        clearInterval(this._fallbackTimer);
-        this._fallbackTimer = null;
-
-        cancelAnimationFrame(this._frame);
-        this._frame = 0;
-
-        window.removeEventListener(
-            'resize',
-            this._scheduleBound
-        );
-
-        if (document.fonts?.removeEventListener) {
-            document.fonts.removeEventListener(
-                'loadingdone',
-                this._scheduleBound
-            );
-        }
+        activeBadges.delete(this);
+        badgeFits.delete(this);
+        badgeObserver?.unobserve(this._source);
     }
 
     build() {
@@ -552,56 +481,19 @@ class SourceBadge extends HTMLElement {
         this._sourceRoot.appendChild(badge);
     }
 
-    startObservers() {
-        this._observer?.disconnect();
-        this._mutationObserver?.disconnect();
-
-        if ('ResizeObserver' in window) {
-            this._observer = new ResizeObserver(
-                this._scheduleBound
-            );
-
-            this._observer.observe(this._source);
-
-            if (this.parentElement) {
-                this._observer.observe(this.parentElement);
-            }
-        } else {
-            clearInterval(this._fallbackTimer);
-
-            this._fallbackTimer = setInterval(
-                this._scheduleBound,
-                1000
-            );
-        }
-        this._mutationObserver = new MutationObserver(
-            this._scheduleBound
-        );
-
-        let parent = this.parentElement;
-
-        while (parent && parent !== document.body) {
-            this._mutationObserver.observe(parent, {
-                attributes: true,
-                attributeFilter: ['class', 'style', 'hidden']
-            });
-
-            parent = parent.parentElement;
-        }
-    }
-
     scheduleFit() {
-        if (!this.isConnected || this._frame) {
-            return;
-        }
-
-        this._frame = requestAnimationFrame(() => {
-            this._frame = 0;
-            this.fit();
+        if (!this.isConnected) return;
+        badgeFits.add(this);
+        if (badgeFrame) return;
+        badgeFrame = requestAnimationFrame(() => {
+            badgeFrame = 0;
+            const fits = Array.from(badgeFits, badge => badge.measure()).filter(Boolean);
+            badgeFits.clear();
+            for (const fit of fits) fit();
         });
     }
 
-    fit() {
+    measure() {
         if (!this._source) return;
         const width = Math.max(
             this._source.offsetWidth,
@@ -642,18 +534,15 @@ class SourceBadge extends HTMLElement {
             options.maxHeight / height,
             maxWidth / width
         );
-        this._scaler.style.transform = `scale(${scale})`;
 
         const displayWidth = `${width * scale}px`;
         const displayHeight = `${height * scale}px`;
 
-        if (this._viewport.style.width !== displayWidth) {
+        return () => {
+            this._scaler.style.transform = `scale(${scale})`;
             this._viewport.style.width = displayWidth;
-        }
-
-        if (this._viewport.style.height !== displayHeight) {
             this._viewport.style.height = displayHeight;
-        }
+        };
     }
 }
 
@@ -688,72 +577,33 @@ const BLOCK_ICON = `
     </svg>
 `;
 
-async function blockUser(userId, btnElement) {
-    if (btnElement?.disabled) return;
+async function blockUser(userId, authorName, button) {
+    if (button.disabled) return;
     if (!globalConfig.userToken) {
         showToast('请先登录', 'error');
         return;
     }
     if (!confirm(
-        '确定要屏蔽「' + (btnElement?.dataset.userName || '该用户') +
+        '确定要屏蔽「' + authorName +
         '」吗？\n\n屏蔽后将无法看到其后续发言。'
     )) return;
 
-    if (btnElement) btnElement.disabled = true;
+    const config = globalConfig;
+    button.disabled = true;
     try {
         const response = await fetch(
-            `${globalConfig.baseUrl}/api/v2/users/${encodeURIComponent(userId)}/block`,
-            { method: 'POST', headers: createAuthHeaders(globalConfig.userToken) }
+            `${config.baseUrl}/api/v2/users/${encodeURIComponent(userId)}/block`,
+            { method: 'POST', headers: createAuthHeaders(config.userToken) }
         );
         if (!response.ok) throw new Error(`请求失败（HTTP ${response.status}）`);
+        if (config !== globalConfig) return;
         showToast('屏蔽成功', 'success');
         await refreshReview();
     } catch (error) {
-        showToast('屏蔽失败: ' + error.message, 'error');
+        if (config === globalConfig) showToast('屏蔽失败: ' + error.message, 'error');
     } finally {
-        if (btnElement) btnElement.disabled = false;
+        button.disabled = false;
     }
-}
-
-async function processBookTags(text) {
-    const regex = /\[bookid:(\d+)(?:\s*\|\s*([a-z,\s]+))?\]/gi;
-
-    return String(text).replace(
-        regex,
-        (match, bookId, optionText = '') => {
-            const options = optionText
-                .toLowerCase()
-                .split(',')
-                .map(value => value.trim());
-
-            return `
-<div
-    class="book-card-placeholder"
-    data-book-id="${bookId}"
-    data-show-tags="${options.includes('tag') ? '1' : '0'}"
-    data-show-bio="${options.includes('bio') ? '1' : '0'}"
-><div class="book-loading">加载书籍信息...</div></div>
-`;
-        }
-    );
-}
-
-function hydrateBookCards(container) {
-    container.querySelectorAll(
-        '.book-card-placeholder[data-book-id]'
-    ).forEach(element => {
-        if (element.dataset.bookLoaded === '1') return;
-        element.dataset.bookLoaded = '1';
-
-        loadBookCard(
-            element.dataset.bookId,
-            element,
-            globalConfig.baseUrl,
-            element.dataset.showTags === '1',
-            element.dataset.showBio === '1',
-            globalConfig.userToken
-        );
-    });
 }
 
 async function loadBookCard(
@@ -764,43 +614,26 @@ async function loadBookCard(
     showBio,
     userToken
 ) {
-    if (!element) return;
-
     element.innerHTML =
         '<div class="book-loading">加载书籍信息...</div>';
 
-    const cacheKey = `${baseUrl}|${bookId}`;
+    const cacheKey = bookId;
 
     try {
-        let data;
-
-        if (bookCache.has(cacheKey)) {
-            data = await bookCache.get(cacheKey);
-        } else {
-            const promise = requestJSON(
-                `${baseUrl}/api/novels/${encodeURIComponent(bookId)}/detail`,
-                {
-                    headers: createAuthHeaders(userToken)
-                }
-            ).then(result => {
-                if (!result.success || !result.id) {
-                    throw new Error('数据错误');
-                }
-
+        let promise = bookCache.get(cacheKey);
+        if (!promise) {
+            promise = requestJSON(`${baseUrl}/api/novels/${encodeURIComponent(bookId)}/detail`, {
+                headers: createAuthHeaders(userToken)
+            }).then(result => {
+                if (!result.success || !result.id) throw new Error('数据错误');
                 return result;
             });
-
             bookCache.set(cacheKey, promise);
-
-            try {
-                data = await promise;
-                bookCache.set(cacheKey, data);
-            } catch (error) {
-                bookCache.delete(cacheKey);
-                throw error;
-            }
+            promise.catch(() => {
+                if (bookCache.get(cacheKey) === promise) bookCache.delete(cacheKey);
+            });
         }
-
+        const data = await promise;
         if (!element.isConnected) return;
 
         renderBookCard(
@@ -971,129 +804,218 @@ function renderBookCard(
     element.replaceChildren(cardLink);
 }
 
-function processSpoiler(text) {
-    return text.replace(
-        /\|\|([^|]+)\|\|/g,
-        (match, content) => {
-            return (
-                '<span class="spoiler" data-spoiler="true">' +
-                content +
-                '</span>'
-            );
+const markdownExtensions = [
+    {
+        name: 'commentFold', level: 'block',
+        start: text => /\[fold:/.exec(text)?.index,
+        tokenizer(text) {
+            const opener = /^\[fold:([^\]\n]+)\]/.exec(text);
+            if (!opener) return;
+            const parts = /^[ \t]{0,3}(`{3,}|~{3,})[^\n]*\n|(`+)|\[(fold:[^\]\n]+|\/fold)\]/gm;
+            parts.lastIndex = opener[0].length;
+            let depth = 1;
+            for (let match; (match = parts.exec(text));) {
+                const [raw, fence, ticks, tag] = match;
+                if (fence) {
+                    const close = new RegExp(`^[ \\t]{0,3}${fence[0]}{${fence.length},}[ \\t]*(?=\\n|$)`, 'gm');
+                    close.lastIndex = parts.lastIndex;
+                    if (!close.test(text)) return;
+                    parts.lastIndex = close.lastIndex;
+                } else if (ticks) {
+                    const close = /`+/g;
+                    close.lastIndex = parts.lastIndex;
+                    for (let run; (run = close.exec(text));) {
+                        if (run[0].length !== ticks.length) continue;
+                        parts.lastIndex = close.lastIndex;
+                        break;
+                    }
+                } else if (tag !== '/fold') {
+                    depth++;
+                } else if (--depth === 0) {
+                    return {
+                        type: 'commentFold', raw: text.slice(0, match.index + raw.length),
+                        title: opener[1], body: text.slice(opener[0].length, match.index).trim()
+                    };
+                }
+            }
+        },
+        renderer: token => markdownSlot(token, 'div')
+    },
+    {
+        name: 'commentBook', level: 'inline',
+        start: text => /\[bookid:/i.exec(text)?.index,
+        tokenizer(text) {
+            const match = /^\[bookid:(\d+)(?:\s*\|\s*([a-z,\s]+))?\]/i.exec(text);
+            if (!match) return;
+            return {
+                type: 'commentBook', raw: match[0], id: match[1],
+                options: (match[2] || '').toLowerCase().split(',').map(option => option.trim())
+            };
+        },
+        renderer: token => markdownSlot(token, 'span')
+    },
+    {
+        name: 'commentSpoiler', level: 'inline',
+        start: text => text.indexOf('||'),
+        tokenizer(text) {
+            const match = /^\|\|([^|]+)\|\|/.exec(text);
+            if (!match) return;
+            return {
+                type: 'commentSpoiler', raw: match[0],
+                tokens: this.lexer.inlineTokens(match[1])
+            };
+        },
+        renderer(token) {
+            return markdownSlot(token, 'span', this.parser.parseInline(token.tokens));
         }
-    );
+    }
+];
+const markdownParser = window.marked?.Marked
+    ? new window.marked.Marked().use({ breaks: true, gfm: true, extensions: markdownExtensions })
+    : null;
+
+let markdownSlots;
+function markdownSlot(token, tag, inner = '') {
+    const key = `${makeId('slot')}-${Math.random().toString(36).slice(2)}`;
+    markdownSlots.set(key, token);
+    return `<${tag} data-comment-slot="${key}">${inner}</${tag}>`;
 }
 
-async function processFoldTags(text, baseUrl, userToken) {
-    const regex = /\[fold:([^\]]+)\]([\s\S]*?)\[\/fold\]/g;
-    let lastIndex = 0;
-    const contentPromises = [];
-    const structureParts = [];
-
-    let match;
-    while ((match = regex.exec(text))) {
-        if (match.index > lastIndex) {
-            structureParts.push({ type: 'text', value: text.slice(lastIndex, match.index) });
-        }
-
-        const title = match[1];
-        const content = match[2];
-        const foldId = makeId('fold');
-
-        structureParts.push({ type: 'fold', id: foldId, title: title });
-        contentPromises.push(renderMarkdown(content.trim(), baseUrl, userToken));
-
-        lastIndex = regex.lastIndex;
-    }
-
-    if (lastIndex < text.length) {
-        structureParts.push({ type: 'text', value: text.slice(lastIndex) });
-    }
-
-    if (contentPromises.length === 0) {
-        return text;
-    }
-
-    const renderedContents = await Promise.all(contentPromises);
-    let foldContentIndex = 0;
-    const resultHtmlParts = [];
-
-    structureParts.forEach(part => {
-        if (part.type === 'text') {
-            resultHtmlParts.push(part.value);
-        } else if (part.type === 'fold') {
-            const renderedContent = renderedContents[foldContentIndex++];
-            resultHtmlParts.push(
-                '\n\n' +
-                '<div class="fold-container">\n' +
-                '<div class="fold-header"' +
-                ` data-fold="${part.id}"` +
-                ' role="button"' +
-                ' tabindex="0"' +
-                ' aria-expanded="false">' +
-                escapeHTML(part.title) +
-                '</div>\n' +
-                `<div class="fold-content" id="${part.id}">\n` +
-                renderedContent.trim() +
-                '\n</div>\n' +
-                '</div>\n\n'
-            );
-        }
-    });
-
-    return resultHtmlParts.join('');
-}
-
-async function renderMarkdown(text, baseUrl, userToken) {
+function fillMarkdown(container, text) {
     const input = String(text ?? '');
-
-    const withBooks = await processBookTags(input);
-    const withFolds = await processFoldTags(
-        withBooks,
-        baseUrl,
-        userToken
-    );
-
-    const withSpoilers = processSpoiler(withFolds);
-    const html = marked.parse(withSpoilers);
-
-    if (!window.DOMPurify) {
-        return escapeHTML(input).replace(/\n/g, '<br>');
+    container.classList.remove('markdown-plain');
+    if (!input || !window.DOMPurify || !markdownParser) {
+        if (input) container.classList.add('markdown-plain');
+        container.textContent = input;
+        return;
     }
 
-    return DOMPurify.sanitize(html, {
-        USE_PROFILES: { html: true },
+    const slots = new Map();
+    markdownSlots = slots;
+    let fragment;
+    try {
+        fragment = window.DOMPurify.sanitize(markdownParser.parse(input), {
+            RETURN_DOM_FRAGMENT: true,
+            USE_PROFILES: { html: true },
+            FORBID_TAGS: ['style', 'script', 'iframe', 'object', 'embed', 'link', 'meta', 'base', 'form', 'button'],
+            FORBID_ATTR: ['style', 'class', 'id', 'name', 'srcset', 'hidden'],
+            ALLOW_DATA_ATTR: false,
+            ADD_ATTR: ['data-comment-slot']
+        });
+    } catch (error) {
+        console.error('评论排版失败:', error);
+        container.classList.add('markdown-plain');
+        container.textContent = input;
+        return;
+    } finally {
+        markdownSlots = null;
+    }
 
-        FORBID_TAGS: [
-            'style',
-            'script',
-            'iframe',
-            'object',
-            'embed',
-            'link',
-            'meta',
-            'base'
-        ],
-        FORBID_ATTR: ['style'],
+    fragment.querySelectorAll('input').forEach(input => {
+        if (input.type !== 'checkbox' || !input.disabled) input.remove();
+    });
+    fragment.querySelectorAll('img').forEach(image => {
+        image.loading = 'lazy';
+        image.decoding = 'async';
+    });
+    const pendingCards = [];
+    for (const slot of fragment.querySelectorAll('[data-comment-slot]')) {
+        const key = slot.getAttribute('data-comment-slot');
+        slot.removeAttribute('data-comment-slot');
+        const token = slots.get(key);
+        if (!token) continue;
+        slots.delete(key);
+        if (token.type === 'commentFold') {
+            slot.className = 'fold-container';
+            const panel = document.createElement('div');
+            const button = document.createElement('button');
+            panel.className = 'fold-content';
+            button.className = 'fold-header';
+            button.textContent = token.title;
+            slot.replaceChildren(button, panel);
+            bindDisclosure(button, panel, () => fillMarkdown(panel, token.body));
+        } else if (token.type === 'commentBook') {
+            slot.className = 'book-card-placeholder';
+            pendingCards.push([slot, token]);
+        } else {
+            slot.className = 'spoiler';
+            bindSpoiler(slot);
+        }
+    }
+    container.replaceChildren(fragment);
+    for (const [slot, token] of pendingCards) {
+        loadBookCard(token.id, slot, globalConfig.baseUrl,
+            token.options.includes('tag'), token.options.includes('bio'), globalConfig.userToken);
+    }
+}
 
-        ALLOW_DATA_ATTR: true
+function bindDisclosure(button, panel, mount, onToggle) {
+    let mounted = false;
+    panel.id = makeId('panel');
+    button.type = 'button';
+    button.setAttribute('aria-controls', panel.id);
+    button.setAttribute('aria-expanded', 'false');
+    button.addEventListener('click', () => {
+        const expanded = button.classList.toggle('expanded');
+        button.setAttribute('aria-expanded', String(expanded));
+        panel.classList.toggle('expanded', expanded);
+        if (expanded && !mounted) {
+            mount();
+            mounted = true;
+        }
+        onToggle?.(expanded);
     });
 }
 
-async function renderComment(
-    comment,
-    isReply = false,
-    depth = 0,
-    rootId = null,
-    baseUrl,
-    userToken
-) {
-    const currentRootId = depth === 0 ? comment.id : rootId;
+function bindSpoiler(spoiler) {
+    let touch = null;
+    let timer;
+    let suppressClickUntil = 0;
+
+    function clearPress() {
+        clearTimeout(timer);
+        touch = null;
+        spoiler.classList.remove('temp-show');
+    }
+
+    spoiler.addEventListener('touchstart', event => {
+        clearPress();
+        if (spoiler.classList.contains('revealed') || event.touches.length !== 1) return;
+        touch = event.changedTouches[0];
+        timer = setTimeout(() => spoiler.classList.add('temp-show'), PRESS_DURATION);
+    }, { passive: true });
+    spoiler.addEventListener('touchmove', event => {
+        if (!touch) return;
+        const current = Array.from(event.touches).find(point => point.identifier === touch.identifier);
+        if (!current || event.touches.length !== 1 ||
+            Math.hypot(current.clientX - touch.clientX, current.clientY - touch.clientY) > MOVE_THRESHOLD) {
+            clearPress();
+        }
+    }, { passive: true });
+    spoiler.addEventListener('touchend', event => {
+        if (!touch) return;
+        const wasHeld = spoiler.classList.contains('temp-show');
+        clearPress();
+        if (!wasHeld) return;
+        if (event.cancelable) event.preventDefault();
+        suppressClickUntil = Date.now() + 500;
+    }, { passive: false });
+    spoiler.addEventListener('touchcancel', clearPress, { passive: true });
+    spoiler.addEventListener('click', event => {
+        if (spoiler.classList.contains('revealed')) return;
+        event.preventDefault();
+        if (Date.now() >= suppressClickUntil) spoiler.classList.add('revealed');
+    });
+}
+
+function renderComment(comment, rootId = null) {
+    const isReply = rootId !== null;
+    const currentRootId = isReply ? rootId : comment.id;
     const authorName = String(comment.authorName || '匿名用户');
     const initial = Array.from(authorName)[0] || '?';
     const isOwnComment = currentUserId !== null && String(comment.authorId) === String(currentUserId);
-    const avatarUrl = safeImageUrl(comment.authorAvatar, baseUrl);
-    const frameUrl = safeImageUrl(comment.authorAvatarFrame, baseUrl);
+    const avatarUrl = safeImageUrl(comment.authorAvatar);
+    const frameUrl = safeImageUrl(comment.authorAvatarFrame);
 
     const avatarClass = isReply ? 'reply-avatar' : 'user-avatar';
     const avatarContainerClass = isReply ? 'reply-avatar-container' : 'user-avatar-container';
@@ -1103,15 +1025,15 @@ async function renderComment(
     const headerClass = isReply ? 'reply-header' : 'comment-header';
 
     const avatarContent = avatarUrl
-        ? `<img src="${escapeHTML(avatarUrl)}" alt="${escapeHTML(authorName)}">`
+        ? `<img loading="lazy" decoding="async" src="${escapeHTML(avatarUrl)}" alt="${escapeHTML(authorName)}">`
         : escapeHTML(initial);
 
     const frameHTML = frameUrl
-        ? `<img src="${escapeHTML(frameUrl)}" class="${isReply ? 'reply-avatar-frame' : 'avatar-frame'}" alt="">`
+        ? `<img loading="lazy" decoding="async" src="${escapeHTML(frameUrl)}" class="${isReply ? 'reply-avatar-frame' : 'avatar-frame'}" alt="">`
         : '';
 
     const blockHTML = !isOwnComment && currentUserId !== null && comment.authorId != null
-        ? `<button class="block-btn" data-user-id="${escapeHTML(comment.authorId)}" data-user-name="${escapeHTML(authorName)}" type="button" aria-label="屏蔽 ${escapeHTML(authorName)}" title="屏蔽该用户">${BLOCK_ICON}</button>`
+        ? `<button class="block-btn" type="button" aria-label="屏蔽 ${escapeHTML(authorName)}" title="屏蔽该用户">${BLOCK_ICON}</button>`
         : '';
 
     let badgesHTML = '';
@@ -1135,76 +1057,38 @@ async function renderComment(
 
     const statsHTML = `
         <div class="${isReply ? 'reply-stats' : 'comment-stats'}">
-            <span class="stat-item helpful ${helpfulActive ? 'active' : ''}" data-id="${escapeHTML(comment.id)}" ${isReply ? `data-parent-comment-id="${escapeHTML(currentRootId)}"` : ''} data-type="helpful" role="button" tabindex="0">
+            <button class="stat-item helpful ${helpfulActive ? 'active' : ''}" type="button" aria-label="有帮助" aria-pressed="${helpfulActive}">
                 ${helpfulActive ? ICONS.helpful.filled : ICONS.helpful.outline}
                 <span class="count">${Number(comment.helpfulCount) || 0}</span>
-            </span>
-            <span class="stat-item not-helpful ${notHelpfulActive ? 'active' : ''}" data-id="${escapeHTML(comment.id)}" ${isReply ? `data-parent-comment-id="${escapeHTML(currentRootId)}"` : ''} data-type="not_helpful" role="button" tabindex="0">
+            </button>
+            <button class="stat-item not-helpful ${notHelpfulActive ? 'active' : ''}" type="button" aria-label="没有帮助" aria-pressed="${notHelpfulActive}">
                 ${notHelpfulActive ? ICONS.not_helpful.filled : ICONS.not_helpful.outline}
                 <span class="count">${Number(comment.notHelpfulCount) || 0}</span>
-            </span>
+            </button>
         </div>
     `;
-
-    const contentHTML = await renderMarkdown(comment.content, baseUrl, userToken);
 
     const replyToHTML = isReply && comment.replyToName
         ? `<div class="reply-to-tag">@ ${escapeHTML(comment.replyToName)}</div>`
         : '';
 
     const deleteHTML = isOwnComment
-        ? `
-            <button class="action-btn delete ${isReply ? 'delete-reply-btn' : 'delete-comment-btn'}"
-                    ${isReply ? `data-reply-id="${escapeHTML(comment.id)}" data-parent-comment-id="${escapeHTML(currentRootId)}"` : `data-comment-id="${escapeHTML(comment.id)}"`}
-                    type="button">🗑️ 删除</button>
-        `
+        ? `<button class="action-btn delete ${isReply ? 'delete-reply-btn' : 'delete-comment-btn'}" type="button">🗑️ 删除</button>`
         : '';
 
     const actionsHTML = `
         <div class="${isReply ? 'reply-actions' : 'comment-actions'}">
             <div class="action-btns-group">
-                <button class="action-btn reply-btn" data-comment-id="${escapeHTML(currentRootId)}" data-author-name="${escapeHTML(authorName)}" type="button">💬 回复</button>
+                <button class="action-btn reply-btn" type="button">💬 回复</button>
                 ${deleteHTML}
             </div>
             ${statsHTML}
         </div>
     `;
 
-    let repliesHTML = '';
-    const replies = Array.isArray(comment.replies) ? comment.replies : [];
-
-    if (replies.length > 0) {
-        const replyItems = await Promise.all(
-            replies.map(reply => renderComment(reply, true, depth + 1, currentRootId, baseUrl, userToken))
-        );
-
-        if (depth === 0) {
-            const repliesId = makeId('replies');
-            repliesHTML = `
-                <div class="replies-toggle">
-                    <button class="replies-toggle-btn" type="button" data-replies="${repliesId}" aria-controls="${repliesId}" aria-expanded="false">
-                        <span class="replies-toggle-pill">
-                            <span class="replies-toggle-label">展开回复</span>
-                            <span class="reply-count">${replies.length}</span>
-                            <svg class="replies-toggle-arrow"
-                                 viewBox="0 0 24 24" fill="none"
-                                 stroke="currentColor" stroke-width="1.8"
-                                 stroke-linecap="round" stroke-linejoin="round"
-                                 aria-hidden="true" focusable="false">
-                                <path d="m6 9 6 6 6-6"></path>
-                            </svg>
-                        </span>
-                    </button>
-                </div>
-                <div class="replies-container" id="${repliesId}">${replyItems.join('')}</div>
-            `;
-        } else {
-            repliesHTML = `<div class="replies-container expanded">${replyItems.join('')}</div>`;
-        }
-    }
-
-    return `
-        <div class="${isReply ? 'reply-item' : 'comment-item'}">
+    const template = document.createElement('template');
+    template.innerHTML = `
+        <article class="${isReply ? 'reply-item' : 'comment-item'}">
             ${replyToHTML}
             <div class="${headerClass}">
                 <div class="${avatarContainerClass}">
@@ -1222,208 +1106,164 @@ async function renderComment(
                 </div>
             </div>
             ${badgesHTML}
-            <div class="${isReply ? 'reply-content' : 'comment-content'}">${contentHTML}</div>
+            <div class="${isReply ? 'reply-content' : 'comment-content'}"></div>
             ${actionsHTML}
-            ${repliesHTML}
-        </div>
+        </article>
     `;
-}
 
-let commentsObserver = null;
-
-function setupCommentsObserver() {
-    if (commentsObserver) {
-        commentsObserver.disconnect();
-    }
-    const sentinel = getUIElement('commentsListEndSentinel');
-    if (!sentinel) return;
-
-    commentsObserver = new IntersectionObserver(entries => {
-        if (entries[0].isIntersecting && currentPage < totalPages && !isLoadingMore) {
-            loadMoreComments();
-        }
-    }, {
-        root: null,
-        rootMargin: '200px',
-        threshold: 0
+    const item = template.content.firstElementChild;
+    item.querySelector('.reply-btn').addEventListener('click', () => {
+        openInputPanel('reply', currentRootId, authorName);
     });
-    commentsObserver.observe(sentinel);
+    item.querySelector('.delete')?.addEventListener('click', event => {
+        deleteEntry(comment.id, currentRootId, isReply, event.currentTarget);
+    });
+    item.querySelector('.block-btn')?.addEventListener('click', event => {
+        blockUser(comment.authorId, authorName, event.currentTarget);
+    });
+    bindReactions(item, comment, currentRootId, isReply);
+    fillMarkdown(item.querySelector(isReply ? '.reply-content' : '.comment-content'), comment.content);
+    appendReplies(item, comment.replies, currentRootId, isReply);
+    return item;
 }
 
-async function getReview(
-    baseUrl,
-    bookName,
-    chapterName,
-    bookId,
-    chapterId,
-    detailUrl,
-    coverUrl,
-    userToken,
-    isInitialLoad = false
-) {
-    const version = ++reviewVersion;
-
-    const commentType = chapterId ? 'chapter' : 'book';
-
-    const chapterParam = chapterId
-        ? `&chapter_id=${encodeURIComponent(chapterId)}`
-        : '';
-
-    const commentsPerPage = 10;
-
-    const apiUrlBase =
-        `${baseUrl}/api/comments` +
-        `?type=${commentType}` +
-        `&book_id=${encodeURIComponent(bookId)}` +
-        chapterParam +
-        `&limit=${commentsPerPage}`;
-
-    try {
-        getUIElement('bookTitle').textContent =
-            bookName;
-
-        getUIElement('chapterTitle').textContent =
-            chapterName || '书评';
-
-        const headers = createAuthHeaders(userToken);
-
-        const firstData = await requestJSON(
-            `${apiUrlBase}&page=1`,
-            { headers }
-        );
-
-        if (firstData.success === false) {
-            throw new Error(firstData.message || '加载失败');
-        }
-
-        totalPages = Math.max(1, Number(firstData?.pagination?.pages) || 1);
-        currentPage = 1;
-
-        if (isInitialLoad || displayedComments.length === 0) {
-            displayedComments = Array.isArray(firstData.comments) ? firstData.comments : [];
-        } else {
-        }
-
-        if (version !== reviewVersion) return;
-
-        await renderDisplayedComments();
-        setupCommentsObserver();
-
-    } catch (error) {
-        if (version !== reviewVersion) return;
-
-        console.error('加载评论失败:', error);
-
-        getUIElement('commentsList').innerHTML =
-            '<div class="error">加载失败，请稍后重试</div>';
-    } finally {
-        isLoadingMore = false;
-    }
-}
-
-async function loadMoreComments() {
-    if (isLoadingMore || currentPage >= totalPages) {
-        return;
-    }
-    isLoadingMore = true;
-
-    const commentsList = getUIElement('commentsList');
-    if (!commentsList) return;
-
-    const loadingDiv = document.createElement('div');
-    loadingDiv.className = 'loading-more';
-    loadingDiv.textContent = '正在加载更多评论...';
-    commentsList.appendChild(loadingDiv);
-
-    try {
-        const commentsPerPage = 10;
-        const apiUrlBase =
-            `${globalConfig.baseUrl}/api/comments` +
-            `?type=${globalConfig.chapterId ? 'chapter' : 'book'}` +
-            `&book_id=${encodeURIComponent(globalConfig.bookId)}` +
-            (globalConfig.chapterId ? `&chapter_id=${encodeURIComponent(globalConfig.chapterId)}` : '') +
-            `&limit=${commentsPerPage}`;
-
-        const headers = createAuthHeaders(globalConfig.userToken);
-        const nextData = await requestJSON(
-            `${apiUrlBase}&page=${currentPage + 1}`,
-            { headers }
-        );
-
-        if (nextData.success === false) {
-            throw new Error(nextData.message || '加载失败');
-        }
-
-        const newComments = Array.isArray(nextData.comments) ? nextData.comments : [];
-        const startIdx = displayedComments.length;
-        displayedComments.push(...newComments);
-
-        currentPage++;
-
-        await renderDisplayedComments(true, startIdx);
-        setupCommentsObserver();
-    } catch (error) {
-        showToast('加载更多评论失败: ' + error.message, 'error');
-        console.error('加载更多评论失败:', error);
-    } finally {
-        commentsList.querySelectorAll('.loading-more').forEach(el => el.remove());
-        isLoadingMore = false;
-    }
-}
-
-
-async function renderDisplayedComments(appendMode = false, startIdx = 0) {
-    const version = ++renderVersion;
-    const container = getUIElement('commentsList');
-    const sentinel = getUIElement('commentsListEndSentinel');
-
-    if (!container) return;
-
-    if (displayedComments.length === 0) {
-        container.innerHTML = `
-            <div class="no-comments">
-                <div class="no-comments-icon">💬</div>
-                <div class="no-comments-text">暂无评论</div>
-            </div>
-        `;
-        return;
-    }
-
-    if (!appendMode) {
-        container.innerHTML = '<div class="loading">加载中...</div>';
-    }
-
-    const commentsToRender = appendMode ? displayedComments.slice(startIdx) : displayedComments;
-    const htmlPromises = commentsToRender.map(comment =>
-        renderComment(comment, false, 0, null, globalConfig.baseUrl, globalConfig.userToken)
-    );
-    const renderedHtmlArray = await Promise.all(htmlPromises);
-
-    if (version !== renderVersion) return;
-
-    if (appendMode) {
-        const tempDiv = document.createElement('div');
-        tempDiv.innerHTML = renderedHtmlArray.join('');
-        while(tempDiv.firstChild) {
-            container.insertBefore(tempDiv.firstChild, sentinel);
-        }
+function appendReplies(item, replies, rootId, isReply) {
+    if (!Array.isArray(replies) || !replies.length) return;
+    const panel = document.createElement('div');
+    panel.className = 'replies-container';
+    const mount = () => {
+        const fragment = document.createDocumentFragment();
+        for (const reply of replies) fragment.append(renderComment(reply, rootId));
+        panel.append(fragment);
+    };
+    if (isReply) {
+        panel.classList.add('expanded');
+        mount();
     } else {
-        container.innerHTML = renderedHtmlArray.join('');
+        const toggle = document.createElement('div');
+        toggle.className = 'replies-toggle';
+        toggle.innerHTML = `
+            <button class="replies-toggle-btn" type="button">
+                <span class="replies-toggle-pill">
+                    <span class="replies-toggle-label">展开回复</span>
+                    <span class="reply-count">${replies.length}</span>
+                    <svg class="replies-toggle-arrow" viewBox="0 0 24 24" fill="none"
+                         stroke="currentColor" stroke-width="1.8" stroke-linecap="round"
+                         stroke-linejoin="round" aria-hidden="true">
+                        <path d="m6 9 6 6 6-6"></path>
+                    </svg>
+                </span>
+            </button>`;
+        const label = toggle.querySelector('.replies-toggle-label');
+        bindDisclosure(toggle.firstElementChild, panel, mount, expanded => {
+            label.textContent = expanded ? '收起回复' : '展开回复';
+        });
+        item.append(toggle);
+    }
+    item.append(panel);
+}
+
+function clearReview() {
+    const previous = review;
+    review = null;
+    previous?.abort.abort();
+    previous?.observer?.disconnect();
+    const button = getUIElement('commentsMore');
+    if (button) button.hidden = true;
+}
+
+function renderReviewError(message) {
+    const error = document.createElement('div');
+    error.className = 'error';
+    error.textContent = message;
+    getUIElement('commentsList').replaceChildren(error);
+}
+
+function refreshReview() {
+    clearReview();
+    const { baseUrl, bookId, chapterId, bookName, chapterName, userToken } = globalConfig;
+    const params = new URLSearchParams({ type: chapterId ? 'chapter' : 'book', book_id: bookId, limit: '10' });
+    if (chapterId) params.set('chapter_id', chapterId);
+    review = {
+        url: `${baseUrl}/api/comments?${params}`,
+        headers: createAuthHeaders(userToken),
+        abort: new AbortController(),
+        observer: null,
+        page: 0,
+        pages: 1,
+        loading: false
+    };
+    getUIElement('bookTitle').textContent = bookName;
+    getUIElement('chapterTitle').textContent = chapterName || '书评';
+    return loadMoreComments(review);
+}
+
+function observeNextPage(state) {
+    const button = getUIElement('commentsMore');
+    state.observer?.disconnect();
+    button.hidden = state.page >= state.pages;
+    button.disabled = false;
+    button.textContent = '加载更多评论';
+    if (button.hidden || typeof IntersectionObserver !== 'function') return;
+    state.observer ||= new IntersectionObserver(entries => {
+        if (entries.some(entry => entry.isIntersecting)) loadMoreComments(state);
+    }, { rootMargin: '200px' });
+    state.observer.observe(button);
+}
+
+async function loadMoreComments(state = review) {
+    if (!state || state !== review || state.loading || state.page >= state.pages) return;
+    const list = getUIElement('commentsList');
+    const button = getUIElement('commentsMore');
+    const page = state.page + 1;
+    state.loading = true;
+    state.observer?.disconnect();
+    button.disabled = true;
+    button.textContent = '正在加载更多评论…';
+    if (page === 1) {
+        button.hidden = true;
+        list.innerHTML = '<div class="loading">加载评论中…</div>';
     }
 
-    if (!sentinel && currentPage < totalPages) {
-        const newSentinel = document.createElement('div');
-        newSentinel.id = 'commentsListEndSentinel';
-        newSentinel.style.height = '1px';
-        newSentinel.style.pointerEvents = 'none';
-        container.appendChild(newSentinel);
-        ui.commentsListEndSentinel = newSentinel;
-    } else if (sentinel) {
-        container.appendChild(sentinel);
-    }
+    let loaded = false;
+    try {
+        const data = await requestJSON(`${state.url}&page=${page}`, {
+            headers: state.headers, signal: state.abort.signal
+        });
+        if (state !== review) return;
+        if (data.success === false) throw new Error(data.message || '加载失败');
 
-    bindInteractiveElements(container);
-    bindActionButtons(container);
+        const comments = Array.isArray(data.comments) ? data.comments : [];
+        const items = comments.map(comment => renderComment(comment));
+        if (items.length) {
+            if (page === 1 || list.firstElementChild?.classList.contains('no-comments')) {
+                list.replaceChildren(...items);
+            } else {
+                list.append(...items);
+            }
+        } else if (page === 1) {
+            list.innerHTML = '<div class="no-comments"><div class="no-comments-icon">💬</div><div class="no-comments-text">暂无评论</div></div>';
+        }
+
+        state.page = page;
+        state.pages = Math.max(page, Number(data.pagination?.pages) || state.pages);
+        loaded = true;
+    } catch (error) {
+        if (state !== review) return;
+        console.error('加载评论失败:', error);
+        if (page === 1) renderReviewError('加载失败，请重试');
+        else showToast('加载更多评论失败: ' + error.message, 'error');
+    } finally {
+        if (state === review) {
+            state.loading = false;
+            if (loaded) observeNextPage(state);
+            else {
+                button.hidden = false;
+                button.disabled = false;
+                button.textContent = '重试加载评论';
+            }
+        }
+    }
 }
 
 function toggleCover(coverUrl) {
@@ -1432,10 +1272,9 @@ function toggleCover(coverUrl) {
 
     if (!coverBox || !coverImage) return;
 
-    if (coverBox.classList.contains('expanded')) {
-        coverBox.classList.remove('expanded');
-        return;
-    }
+    const expanded = coverBox.classList.toggle('expanded');
+    getUIElement('headerBox').setAttribute('aria-expanded', String(expanded));
+    if (!expanded) return;
 
     const url = safeImageUrl(coverUrl);
 
@@ -1474,8 +1313,6 @@ function toggleCover(coverUrl) {
             'data:image/svg+xml;charset=utf-8,' +
             encodeURIComponent(svg);
     }
-
-    coverBox.classList.add('expanded');
 }
 
 function initFabMenu() {
@@ -1486,24 +1323,21 @@ function initFabMenu() {
 
     if (!main || !options || !fabJump || !fabComment) return;
 
-    main.addEventListener('click', () => {
-        main.classList.toggle('active');
-        options.classList.toggle('active');
+    const setExpanded = expanded => {
+        main.classList.toggle('active', expanded);
+        main.setAttribute('aria-expanded', String(expanded));
+        main.setAttribute('aria-label', expanded ? '收起快捷菜单' : '展开快捷菜单');
+        options.hidden = !expanded;
+    };
+    main.addEventListener('click', () => setExpanded(options.hidden));
+    fabJump.addEventListener('click', () => {
+        setExpanded(false);
+        if (globalConfig.detailUrl) window.location.href = globalConfig.detailUrl;
     });
-
-    fabJump.addEventListener(
-        'click',
-        () => {
-            if (globalConfig.detailUrl) {
-                window.location.href = globalConfig.detailUrl;
-            }
-        }
-    );
-
-    fabComment.addEventListener(
-        'click',
-        () => openInputPanel('comment')
-    );
+    fabComment.addEventListener('click', () => {
+        setExpanded(false);
+        openInputPanel('comment');
+    });
 }
 
 function insertAtCursor(textarea, text, offset = 0) {
@@ -1645,11 +1479,7 @@ function openInputPanel(mode, commentId = null, authorName = null) {
 
     if (!overlay || !title || !subtitle || !field || !inputPreview) return;
 
-    currentInputMode = mode;
-    currentCommentId = commentId;
-    currentReplyToName = authorName;
-
-    previewVersion++;
+    editor = { mode, commentId, authorName };
 
     if (mode === 'comment') {
         title.textContent = globalConfig.chapterId
@@ -1666,106 +1496,64 @@ function openInputPanel(mode, commentId = null, authorName = null) {
 
     setInputTab('edit');
 
-    inputPreview.innerHTML = '';
-
+    inputPreview.replaceChildren();
+    document.body.classList.add('editor-open');
     overlay.classList.add('active');
     field.focus();
 }
 
 function closeInputPanel() {
-    const overlay = getUIElement('inputOverlay');
-    if (overlay) {
-        overlay.classList.remove('active');
-    }
-
-
-    currentInputMode = null;
-    currentCommentId = null;
-    currentReplyToName = null;
-
-    previewVersion++;
+    if (!editor) return;
+    editor = null;
+    getUIElement('inputField').blur();
+    getUIElement('inputOverlay').classList.remove('active');
+    getUIElement('inputPreview').replaceChildren();
+    document.body.classList.remove('editor-open');
 }
 
 async function submitInput() {
-    const field = getUIElement('inputField');
-    if (!field) return;
-    const content = field.value.trim();
-
+    const draft = editor;
+    const config = globalConfig;
+    const button = getUIElement('inputSubmit');
+    if (!draft || button.disabled) return;
+    const content = getUIElement('inputField').value.trim();
     if (!content) {
         showToast('请输入内容', 'error');
         return;
     }
-
-    if (!globalConfig.userToken) {
+    if (!config.userToken) {
         showToast('未登录，无法发表评论', 'error');
         return;
     }
 
-    if (!['comment', 'reply'].includes(currentInputMode)) {
-        return;
-    }
+    const isReply = draft.mode === 'reply';
+    const chapterId = config.chapterId;
+    const url = config.baseUrl + '/api/comments' + (isReply
+        ? `/${encodeURIComponent(draft.commentId)}/replies`
+        : '');
+    const body = isReply
+        ? { content, reply_to_name: draft.authorName }
+        : { content, book_id: config.bookId, type: chapterId ? 'chapter' : 'book',
+            ...(chapterId ? { chapter_id: chapterId } : {}) };
 
-    const submitButton = getUIElement('inputSubmit');
-    if (!submitButton) return;
-
-    if (submitButton.disabled) return;
-
-    submitButton.disabled = true;
-    submitButton.textContent = '发送中...';
-
+    button.disabled = true;
+    button.textContent = '发送中…';
     try {
-        const headers = createAuthHeaders(
-            globalConfig.userToken
-        );
-
-        headers['Content-Type'] = 'application/json';
-
-        let url;
-        let body;
-
-        if (currentInputMode === 'comment') {
-            url =
-                `${globalConfig.baseUrl}/api/comments`;
-
-            body = {
-                type: globalConfig.chapterId ? 'chapter' : 'book',
-                book_id: globalConfig.bookId,
-                content
-            };
-
-            if (globalConfig.chapterId) {
-                body.chapter_id = globalConfig.chapterId;
-            }
-        } else {
-            url =
-                `${globalConfig.baseUrl}/api/comments/${currentCommentId}/replies`;
-
-            body = {
-                content,
-                reply_to_name: currentReplyToName
-            };
-        }
-
         const result = await requestJSON(url, {
             method: 'POST',
-            headers,
+            headers: { ...createAuthHeaders(config.userToken), 'Content-Type': 'application/json' },
             body: JSON.stringify(body)
         });
-
-        if (!result.success) {
-            throw new Error(result.message || '发表失败');
-        }
-
+        if (!result.success) throw new Error(result.message || '发表失败');
+        if (config !== globalConfig) return;
         showToast('发表成功', 'success');
-        closeInputPanel();
-
+        if (editor === draft) closeInputPanel();
         await refreshReview();
     } catch (error) {
-        console.error('发表失败:', error);
-        showToast('发表失败: ' + error.message, 'error');
+        if (config === globalConfig) showToast('发表失败: ' + error.message, 'error');
     } finally {
-        submitButton.disabled = false;
-        submitButton.textContent = '发送';
+        button.disabled = false;
+        button.textContent = '发送';
     }
 }
 
@@ -1795,33 +1583,14 @@ function initInputPanel() {
 
     document.querySelectorAll('.input-tab-btn')
         .forEach(button => {
-            button.addEventListener('click', async () => {
+            button.addEventListener('click', () => {
                 const tab = button.dataset.tab;
-                const version = ++previewVersion;
-
                 setInputTab(tab);
-
-                if (tab !== 'preview') return;
-
-                inputPreview.innerHTML =
-                    '<div class="book-loading">渲染中...</div>';
-
-                try {
-                    const html = await renderMarkdown(
-                        inputField.value,
-                        globalConfig.baseUrl,
-                        globalConfig.userToken
-                    );
-
-                    if (version !== previewVersion) return;
-
-                    inputPreview.innerHTML = html;
-                    bindInteractiveElements(inputPreview);
-                } catch (error) {
-                    if (version !== previewVersion) return;
-
-                    inputPreview.textContent =
-                        '预览失败: ' + error.message;
+                if (tab === 'preview') {
+                    inputField.blur();
+                    fillMarkdown(inputPreview, inputField.value);
+                } else {
+                    inputPreview.replaceChildren();
                 }
             });
         });
@@ -1829,591 +1598,76 @@ function initInputPanel() {
     initMarkdownShortcuts();
 }
 
-async function deleteEntry(id, parentCommentId, isReply) {
+async function deleteEntry(id, parentCommentId, isReply, button) {
     const label = isReply ? '回复' : '评论';
-
-    if (!confirm(`确定要删除这条${label}吗？`)) {
-        return;
-    }
-
+    if (button.disabled) return;
     if (!globalConfig.userToken) {
         showToast(`未登录，无法删除${label}`, 'error');
         return;
     }
+    if (!confirm(`确定要删除这条${label}吗？`)) return;
 
+    const config = globalConfig;
+    const path = isReply
+        ? `${encodeURIComponent(parentCommentId)}/replies/${encodeURIComponent(id)}`
+        : encodeURIComponent(id);
+    button.disabled = true;
     try {
-        const url = isReply
-            ? `${globalConfig.baseUrl}/api/comments/${encodeURIComponent(parentCommentId)}/replies/${encodeURIComponent(id)}`
-            : `${globalConfig.baseUrl}/api/comments/${encodeURIComponent(id)}`;
-
-        const result = await requestJSON(url, {
-            method: 'DELETE',
-            headers: createAuthHeaders(globalConfig.userToken)
+        const result = await requestJSON(`${config.baseUrl}/api/comments/${path}`, {
+            method: 'DELETE', headers: createAuthHeaders(config.userToken)
         });
-
-        if (!result.success) {
-            throw new Error(result.message || '删除失败');
-        }
-
+        if (!result.success) throw new Error(result.message || '删除失败');
+        if (config !== globalConfig) return;
         showToast('删除成功', 'success');
         await refreshReview();
     } catch (error) {
-        console.error('删除失败:', error);
-        showToast('删除失败: ' + error.message, 'error');
-    }
-}
-
-function deleteComment(commentId) {
-    return deleteEntry(commentId, null, false);
-}
-
-function deleteReply(replyId, parentCommentId) {
-    return deleteEntry(replyId, parentCommentId, true);
-}
-
-function findCachedComment(id, isReply) {
-    function visit(list, replyLevel) {
-        for (const item of list) {
-            if (
-                replyLevel === isReply &&
-                String(item.id) === String(id)
-            ) {
-                return item;
-            }
-
-            if (Array.isArray(item.replies)) {
-                const found = visit(item.replies, true);
-                if (found) return found;
-            }
-        }
-
-        return null;
-    }
-
-    return visit(displayedComments, false);
-}
-
-function updateReactionButton(button, type, active, count) {
-    button.classList.toggle('active', active);
-
-    button.innerHTML = `
-        ${active ? ICONS[type].filled : ICONS[type].outline}
-        <span class="count">${Number(count) || 0}</span>
-    `;
-}
-
-async function handleReaction(
-    commentId,
-    reactionType,
-    targetElement
-) {
-    if (!globalConfig.userToken) {
-        showToast('请先登录后再进行操作', 'error');
-        return;
-    }
-
-    if (!ICONS[reactionType]) return;
-
-    const statsContainer = targetElement.closest(
-        '.comment-stats, .reply-stats'
-    );
-
-    if (!statsContainer || statsContainer.dataset.pending) {
-        return;
-    }
-
-    statsContainer.dataset.pending = '1';
-
-    statsContainer.querySelectorAll('.stat-item')
-        .forEach(button => button.classList.add('pending'));
-
-    try {
-        const headers = createAuthHeaders(
-            globalConfig.userToken
-        );
-
-        headers['Content-Type'] = 'application/json';
-
-        const isReply = statsContainer.classList.contains(
-            'reply-stats'
-        );
-
-        const parentCommentId = targetElement.dataset.parentCommentId;
-
-        const url = isReply
-            ? `${globalConfig.baseUrl}/api/comments/${encodeURIComponent(parentCommentId)}/replies/${encodeURIComponent(commentId)}/reactions`
-            : `${globalConfig.baseUrl}/api/comments/${encodeURIComponent(commentId)}/reactions`;
-
-        const body = {
-            reaction_type: reactionType
-        };
-
-        const result = await requestJSON(
-            url,
-            {
-                method: 'POST',
-                headers,
-                body: JSON.stringify(body)
-            }
-        );
-
-        if (!result.success || !result.counts) {
-            throw new Error(result.message || '操作失败');
-        }
-
-        const helpfulButton = statsContainer.querySelector(
-            '.helpful'
-        );
-
-        const notHelpfulButton = statsContainer.querySelector(
-            '.not-helpful'
-        );
-
-        let helpfulActive = helpfulButton.classList.contains('active');
-        let notHelpfulActive = notHelpfulButton.classList.contains('active');
-
-        const serverReactions =
-            Array.isArray(result.userReactions)
-                ? result.userReactions
-                : Array.isArray(result.user_reactions)
-                    ? result.user_reactions
-                    : null;
-
-        if (serverReactions) {
-            helpfulActive = serverReactions.includes('helpful');
-            notHelpfulActive = serverReactions.includes('not_helpful');
-        } else if (reactionType === 'helpful') {
-            helpfulActive = !helpfulActive;
-        } else {
-            notHelpfulActive = !notHelpfulActive;
-        }
-
-        updateReactionButton(
-            helpfulButton,
-            'helpful',
-            helpfulActive,
-            result.counts.helpful
-        );
-
-        updateReactionButton(
-            notHelpfulButton,
-            'not_helpful',
-            notHelpfulActive,
-            result.counts.not_helpful
-        );
-
-        const cached = findCachedComment(commentId, isReply);
-
-        if (cached) {
-            cached.helpfulCount =
-                Number(result.counts.helpful) || 0;
-
-            cached.notHelpfulCount =
-                Number(result.counts.not_helpful) || 0;
-
-            cached.userReactions = [
-                ...(helpfulActive ? ['helpful'] : []),
-                ...(notHelpfulActive ? ['not_helpful'] : [])
-            ];
-        }
-    } catch (error) {
-        console.error('评价失败:', error);
-        showToast('操作失败: ' + error.message, 'error');
+        if (config === globalConfig) showToast('删除失败: ' + error.message, 'error');
     } finally {
-        delete statsContainer.dataset.pending;
-
-        statsContainer.querySelectorAll('.stat-item')
-            .forEach(button => button.classList.remove('pending'));
+        button.disabled = false;
     }
 }
 
-function bindActionButtons(
-    container = getUIElement('commentsList')
-) {
-    if (!container) return;
-
-    container.querySelectorAll('.reply-btn').forEach(button => {
-        if (button.dataset.bound) return;
-        button.dataset.bound = '1';
-
-        button.addEventListener('click', () => {
-            openInputPanel(
-                'reply',
-                button.dataset.commentId,
-                button.dataset.authorName
-            );
-        });
-    });
-
-    container.querySelectorAll('.delete-comment-btn')
-        .forEach(button => {
-            if (button.dataset.bound) return;
-            button.dataset.bound = '1';
-
-            button.addEventListener('click', () => {
-                deleteComment(button.dataset.commentId);
-            });
-        });
-
-    container.querySelectorAll('.delete-reply-btn')
-        .forEach(button => {
-            if (button.dataset.bound) return;
-            button.dataset.bound = '1';
-
-            button.addEventListener('click', () => {
-                deleteReply(
-                    button.dataset.replyId,
-                    button.dataset.parentCommentId
-                );
-            });
-        });
-
-    container.querySelectorAll('.block-btn')
-        .forEach(button => {
-            if (button.dataset.bound) return;
-            button.dataset.bound = '1';
-
-            button.addEventListener('click', event => {
-                event.stopPropagation();
-                event.preventDefault();
-
-                blockUser(
-                    button.dataset.userId,
-                    button
-                );
-            });
-        });
-
-    container.querySelectorAll('.stat-item')
-        .forEach(button => {
-            if (button.dataset.bound) return;
-            button.dataset.bound = '1';
-
-            button.addEventListener('click', event => {
-                event.stopPropagation();
-
-                handleReaction(
-                    button.dataset.id,
-                    button.dataset.type,
-                    button
-                );
-            });
-
-            button.addEventListener('keydown', event => {
-                if (event.key === 'Enter' || event.key === ' ') {
-                    event.preventDefault();
-                    button.click();
-                }
-            });
-        });
-}
-
-function bindInteractiveElements(container) {
-    if (!container) return;
-
-    container.querySelectorAll('.fold-container:not(.expanded) .fold-content img').forEach(img => {
-        if (img.dataset.srcLoaded || img.closest('source-badge') || img.closest('.book-card')) {
-            return;
-        }
-
-        const originalSrc = img.src;
-        if (originalSrc) {
-            img.dataset.src = originalSrc;
-            img.removeAttribute('src');
-            img.dataset.srcLoaded = '1';
-        }
-    });
-
-    container.querySelectorAll('.spoiler').forEach(spoiler => {
-        if (spoiler.dataset.bound) return;
-        spoiler.dataset.bound = '1';
-
-        spoiler.addEventListener('click', revealSpoilerClick);
-
-        spoiler.addEventListener(
-            'touchstart',
-            spoilerTouchStart,
-            { passive: true }
-        );
-
-        spoiler.addEventListener(
-            'touchmove',
-            spoilerTouchMove,
-            { passive: true }
-        );
-
-        spoiler.addEventListener(
-            'touchend',
-            spoilerTouchEnd,
-            { passive: false }
-        );
-
-        spoiler.addEventListener(
-            'touchcancel',
-            spoilerTouchCancel
-        );
-    });
-
-    container.querySelectorAll('.fold-header').forEach(header => {
-        if (header.dataset.bound) return;
-        header.dataset.bound = '1';
-
-        header.addEventListener('click', toggleFoldClick);
-
-        header.addEventListener(
-            'touchend',
-            toggleFoldTouchEnd,
-            { passive: false }
-        );
-
-        header.addEventListener('keydown', event => {
-            if (event.key === 'Enter' || event.key === ' ') {
-                event.preventDefault();
-                header.click();
-            }
-        });
-    });
-
-    container.querySelectorAll('.replies-toggle-btn')
-        .forEach(button => {
-            if (button.dataset.bound) return;
-            button.dataset.bound = '1';
-
-            button.addEventListener('click', toggleRepliesClick);
-
-            button.addEventListener(
-                'touchend',
-                toggleRepliesTouchEnd,
-                { passive: false }
-            );
-        });
-
-    hydrateBookCards(container);
-}
-
-function revealSpoilerClick(event) {
-    const target = event.currentTarget;
-
-    if (Date.now() < Number(target.dataset.suppressClickUntil || 0)) {
-        event.preventDefault();
-        return;
-    }
-
-    if (!target.classList.contains('revealed')) {
-        target.classList.add('revealed');
-    }
-}
-
-function spoilerTouchStart(event) {
-    const target = event.currentTarget;
-
-    if (target.classList.contains('revealed')) return;
-
-    startTime = Date.now();
-    hasMoved = false;
-
-    touchStartX = event.touches[0].clientX;
-    touchStartY = event.touches[0].clientY;
-
-    clearTimeout(pressTimer);
-
-    pressTimer = setTimeout(() => {
-        if (!hasMoved) {
-            target.classList.add('temp-show');
-        }
-    }, PRESS_DURATION);
-}
-
-function spoilerTouchMove(event) {
-    const target = event.currentTarget;
-
-    const deltaX = Math.abs(
-        event.touches[0].clientX - touchStartX
-    );
-
-    const deltaY = Math.abs(
-        event.touches[0].clientY - touchStartY
-    );
-
-    if (deltaX > MOVE_THRESHOLD || deltaY > MOVE_THRESHOLD) {
-        hasMoved = true;
-
-        clearTimeout(pressTimer);
-        pressTimer = null;
-
-        target.classList.remove('temp-show');
-    }
-}
-
-function spoilerTouchEnd(event) {
-    const target = event.currentTarget;
-
-    clearTimeout(pressTimer);
-    pressTimer = null;
-
-    target.classList.remove('temp-show');
-
-    if (target.classList.contains('revealed')) return;
-
-    const duration = Date.now() - startTime;
-
-    target.dataset.suppressClickUntil = String(Date.now() + 700);
-
-    if (!hasMoved) {
-        event.preventDefault();
-
-        if (duration < PRESS_DURATION) {
-            target.classList.add('revealed');
-        }
-    }
-}
-
-function spoilerTouchCancel(event) {
-    clearTimeout(pressTimer);
-    pressTimer = null;
-
-    event.currentTarget.classList.remove('temp-show');
-    hasMoved = true;
-}
-
-function toggleFold(header) {
-    const content = getUIElement(
-        header.dataset.fold
-    );
-
-    if (!content) return;
-
-    const expanded = header.classList.toggle('expanded');
-
-    content.classList.toggle('expanded', expanded);
-    header.setAttribute('aria-expanded', String(expanded));
-
-    if (expanded) {
-        content.querySelectorAll('img[data-src]').forEach(img => {
-            if (img.closest('source-badge') || img.closest('.book-card')) {
-                return;
-            }
-            img.src = img.dataset.src;
-            img.removeAttribute('data-src');
-            img.removeAttribute('data-srcLoaded');
-        });
-        content.querySelectorAll('source-badge').forEach(badge => {
-            badge.scheduleFit?.();
-        });
-        hydrateBookCards(content);
-    }
-}
-
-function toggleFoldClick(event) {
-    const header = event.currentTarget;
-
-    if (
-        Date.now() <
-        Number(header.dataset.suppressClickUntil || 0)
-    ) {
-        return;
-    }
-
-    toggleFold(header);
-}
-
-function toggleFoldTouchEnd(event) {
-    const header = event.currentTarget;
-
-    header.dataset.suppressClickUntil = String(Date.now() + 700);
-
-    if (!hasMoved) {
-        event.preventDefault();
-        toggleFold(header);
-    }
-}
-
-function toggleReplies(button) {
-    const container = getUIElement(button.dataset.replies);
-    if (!container) return;
-
-    const expanded = !button.classList.contains('expanded');
-    button.classList.toggle('expanded', expanded);
-    button.setAttribute('aria-expanded', String(expanded));
-
-    const label = button.querySelector('.replies-toggle-label');
-    if (label) label.textContent = expanded ? '收起回复' : '展开回复';
-
-    const currentOpacity = container.classList.contains('expanded')
-        ? Number.parseFloat(getComputedStyle(container).opacity)
-        : 0;
-    const previousAnimation = replyAnimations.get(container);
-    if (previousAnimation) {
-        previousAnimation.cancel();
-        replyAnimations.delete(container);
-    }
-
-    const reduceMotion = window.matchMedia(
-        '(prefers-reduced-motion: reduce)'
-    ).matches;
-
-    if (expanded) {
-        container.querySelectorAll('img[data-src]').forEach(img => {
-            if (img.closest('source-badge') || img.closest('.book-card')) {
-                return;
-            }
-            img.src = img.dataset.src;
-            img.removeAttribute('data-src');
-            img.removeAttribute('data-srcLoaded');
-        });
-        container.querySelectorAll('source-badge').forEach(badge => {
-            badge.scheduleFit?.();
-        });
-        hydrateBookCards(container);
-    }
-
-
-    if (reduceMotion || typeof container.animate !== 'function') {
-        container.classList.toggle('expanded', expanded);
-        return;
-    }
-
-    container.classList.add('expanded');
-
-    const animation = container.animate(
-        [
-            { opacity: Number.isFinite(currentOpacity) ? currentOpacity : 1 },
-            { opacity: expanded ? 1 : 0 }
-        ],
-        { duration: 240, easing: 'ease-in-out', fill: 'forwards' }
-    );
-    replyAnimations.set(container, animation);
-
-    animation.onfinish = () => {
-        if (replyAnimations.get(container) !== animation) return;
-        container.classList.toggle('expanded', expanded);
-        replyAnimations.delete(container);
-        animation.cancel();
+function bindReactions(item, comment, rootId, isReply) {
+    const buttons = {
+        helpful: item.querySelector('.stat-item.helpful'),
+        not_helpful: item.querySelector('.stat-item.not-helpful')
     };
-}
-
-function toggleRepliesClick(event) {
-    const button = event.currentTarget;
-
-    if (
-        event.detail !== 0 &&
-        Date.now() <
-        Number(button.dataset.suppressClickUntil || 0)
-    ) {
-        return;
-    }
-
-    toggleReplies(button);
-}
-
-function toggleRepliesTouchEnd(event) {
-    const button = event.currentTarget;
-
-    button.dataset.suppressClickUntil = String(Date.now() + 700);
-
-    if (!hasMoved) {
-        event.preventDefault();
-        toggleReplies(button);
+    const path = isReply
+        ? `${encodeURIComponent(rootId)}/replies/${encodeURIComponent(comment.id)}`
+        : encodeURIComponent(comment.id);
+    for (const [reaction, button] of Object.entries(buttons)) {
+        button.addEventListener('click', async () => {
+            const config = globalConfig;
+            if (button.disabled) return;
+            if (!config.userToken) {
+                showToast('请先登录后再进行操作', 'error');
+                return;
+            }
+            for (const control of Object.values(buttons)) control.disabled = true;
+            try {
+                const result = await requestJSON(`${config.baseUrl}/api/comments/${path}/reactions`, {
+                    method: 'POST',
+                    headers: { ...createAuthHeaders(config.userToken), 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ reaction_type: reaction })
+                });
+                if (!result.success || !result.counts) throw new Error(result.message || '操作失败');
+                const serverReactions = Array.isArray(result.userReactions) ? result.userReactions : result.user_reactions;
+                for (const [type, control] of Object.entries(buttons)) {
+                    const wasActive = control.classList.contains('active');
+                    const active = Array.isArray(serverReactions)
+                        ? serverReactions.includes(type)
+                        : type === reaction ? !wasActive : wasActive;
+                    control.classList.toggle('active', active);
+                    control.setAttribute('aria-pressed', String(active));
+                    control.innerHTML = `${active ? ICONS[type].filled : ICONS[type].outline}
+                        <span class="count">${Number(result.counts[type]) || 0}</span>`;
+                }
+            } catch (error) {
+                if (item.isConnected) showToast('操作失败: ' + error.message, 'error');
+            } finally {
+                for (const control of Object.values(buttons)) control.disabled = false;
+            }
+        });
     }
 }
 
@@ -2465,7 +1719,7 @@ function showImageViewer(target) {
 }
 
 function initImageViewer() {
-    const excluded = '.avatar-frame, .reply-avatar-frame, .book-card, .viewer-container';
+    const excluded = '.avatar-frame, .reply-avatar-frame, .book-card, .viewer-container, .spoiler:not(.revealed):not(.temp-show)';
 
     document.addEventListener('click', event => {
         if (activeImageViewer || event.defaultPrevented || event.button !== 0) return;
@@ -2473,7 +1727,7 @@ function initImageViewer() {
         const path = event.composedPath ? event.composedPath() : [event.target];
         const target = path.find(node => node instanceof Element && node.tagName === 'IMG');
 
-        if (!target || target.closest(excluded) ||
+        if (!target || !target.isConnected || target.closest(excluded) ||
             path.some(node => node instanceof Element && node.matches(excluded))) return;
 
         if (target === getUIElement('coverImage') &&
@@ -2483,58 +1737,13 @@ function initImageViewer() {
     });
 }
 
-document.addEventListener(
-    'touchstart',
-    event => {
-        if (!event.touches.length) return;
-
-        touchStartX = event.touches[0].clientX;
-        touchStartY = event.touches[0].clientY;
-        hasMoved = false;
-    },
-    { passive: true }
-);
-
-document.addEventListener(
-    'touchmove',
-    event => {
-        if (hasMoved || !event.touches.length) return;
-
-        const deltaX = Math.abs(
-            event.touches[0].clientX - touchStartX
-        );
-
-        const deltaY = Math.abs(
-            event.touches[0].clientY - touchStartY
-        );
-
-        if (
-            deltaX > MOVE_THRESHOLD ||
-            deltaY > MOVE_THRESHOLD
-        ) {
-            hasMoved = true;
-        }
-    },
-    { passive: true }
-);
-
-document.addEventListener(
-    'touchcancel',
-    () => {
-        hasMoved = true;
-
-        clearTimeout(pressTimer);
-
-        pressTimer = null;
-    },
-    { passive: true }
-);
-
 function initComments(config) {
     if (!Array.isArray(config)) {
-        getUIElement('commentsList').innerHTML =
-            '<div class="error">配置格式错误</div>';
-
+        clearReview();
+        closeInputPanel();
+        globalConfig = {};
+        bookCache.clear();
+        renderReviewError('配置格式错误');
         return;
     }
 
@@ -2546,6 +1755,13 @@ function initComments(config) {
     const detailUrl = config[5] || '#';
     const coverUrl = config[6] || '';
     const userToken = config[7] || '';
+
+    clearReview();
+    closeInputPanel();
+    bookCache.clear();
+    getUIElement('coverBox')?.classList.remove('expanded');
+    getUIElement('coverImage')?.removeAttribute('src');
+    getUIElement('headerBox')?.setAttribute('aria-expanded', 'false');
 
     globalConfig = {
         baseUrl,
@@ -2563,56 +1779,25 @@ function initComments(config) {
     if (!uiInitialized) {
         uiInitialized = true;
 
-        ui.toastContainer = document.getElementById('toastContainer');
-        ui.bookTitle = document.getElementById('bookTitle');
-        ui.chapterTitle = document.getElementById('chapterTitle');
-        ui.coverBox = document.getElementById('coverBox');
-        ui.coverImage = document.getElementById('coverImage');
-        ui.commentsList = document.getElementById('commentsList');
-        ui.fabMain = document.getElementById('fabMain');
-        ui.fabOptions = document.getElementById('fabOptions');
-        ui.fabJump = document.getElementById('fabJump');
-        ui.fabComment = document.getElementById('fabComment');
-        ui.inputOverlay = document.getElementById('inputOverlay');
-        ui.inputTitle = document.getElementById('inputTitle');
-        ui.inputSubtitle = document.getElementById('inputSubtitle');
-        ui.inputField = document.getElementById('inputField');
-        ui.inputPreview = document.getElementById('inputPreview');
-        ui.markdownShortcuts = document.getElementById('markdownShortcuts');
-        ui.inputCancel = document.getElementById('inputCancel');
-        ui.inputSubmit = document.getElementById('inputSubmit');
-        ui.headerBox = document.getElementById('headerBox');
-        ui.commentsListEndSentinel = document.getElementById('commentsListEndSentinel');
-
-
         initFabMenu();
         initImageViewer();
         initInputPanel();
 
-        const headerBox = getUIElement('headerBox');
-        const coverImage = getUIElement('coverImage');
-        if (headerBox) {
-            headerBox.addEventListener('click', event => {
-                if (event.target !== coverImage) {
-                    toggleCover(globalConfig.coverUrl);
-                }
-            });
-            headerBox.style.cursor = 'pointer';
-        }
+        getUIElement('headerBox').addEventListener('click', () => toggleCover(globalConfig.coverUrl));
+        getUIElement('commentsMore').addEventListener('click', () => loadMoreComments());
     }
 
-    if (!window.DOMPurify) {
+    if (!window.DOMPurify || !markdownParser) {
         showToast(
-            'HTML 净化组件加载失败，部分内容将以纯文本显示',
+            '排版组件加载失败，评论将以纯文本显示',
             'error',
             5000
         );
     }
 
     if (baseUrl && bookId) {
-        refreshReview();
+        return refreshReview();
     } else {
-        getUIElement('commentsList').innerHTML =
-            '<div class="error">缺少必要参数</div>';
+        renderReviewError('缺少必要参数');
     }
 }
