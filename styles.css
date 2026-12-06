@@ -1445,25 +1445,6 @@ source-badge {
     font-size: 20px;
 }
 
-.fab-option-label {
-    position: absolute;
-    right: 56px;
-    white-space: nowrap;
-    background: #333;
-    color: #fff;
-    padding: 6px 12px;
-    border-radius: 4px;
-    font-size: 12px;
-    pointer-events: none;
-}
-
-@media (prefers-color-scheme: dark) {
-    .fab-option-label {
-        background: #fff;
-        color: #333;
-    }
-}
-
 .input-overlay {
     --editor-bg: #fff;
     --editor-soft: #f3f5f9;
