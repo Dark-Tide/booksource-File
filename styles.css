@@ -117,14 +117,17 @@ button {
 }
 
 .cover-box {
-    background: var(--surface);
+    background: transparent;
     overflow: hidden;
     max-height: 0;
-    padding: 0 20px;
+    padding: 0;
     margin: 0;
     border: none;
     box-shadow: none;
     border-radius: 0;
+    display: flex;
+    justify-content: center;
+    align-items: center;
     transition:
         max-height .4s ease-out,
         margin-bottom .4s ease-out,
@@ -132,26 +135,34 @@ button {
 }
 
 .cover-box.expanded {
-    max-height: 500px;
-    padding: 10px 20px;
+    max-height: 800px;
+    padding: 14px 20px 20px 20px;
     margin-bottom: 20px;
     border-radius: 0 0 8px 8px;
-    border-top: 1px solid var(--border);
-    box-shadow: 0 8px 10px rgba(0, 0, 0, .08);
+    border-top: none;
+    box-shadow: none;
 }
 
 @media (max-width: 400px) {
     .cover-box.expanded {
-        max-height: 400px;
+        max-height: 500px;
     }
 }
 
 .cover-image {
-    width: 100%;
+    width: auto;
+    max-width: 100%;
+    max-height: 450px;
     height: auto;
-    border-radius: 4px;
+    border-radius: 6px;
     display: block;
-    box-shadow: 0 2px 6px rgba(0, 0, 0, .1);
+    box-shadow: 0 4px 16px rgba(0, 0, 0, .15);
+}
+
+@media (prefers-color-scheme: dark) {
+    .cover-image {
+        box-shadow: 0 4px 16px rgba(0, 0, 0, .4);
+    }
 }
 
 .comments-list {
