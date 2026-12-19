@@ -1,18 +1,37 @@
 const MOVE_THRESHOLD = 15;
 const PRESS_DURATION = 500;
+const BOOK_CACHE_LIMIT = 50;
 const bookCache = new Map();
 const activeBadges = new Set();
 const badgeFits = new Set();
 let badgeFrame = 0;
 let review = null;
 
+function getCachedBook(key) {
+    const cached = bookCache.get(key);
+    if (cached) {
+        bookCache.delete(key);
+        bookCache.set(key, cached);
+    }
+    return cached;
+}
+
+function setCachedBook(key, promise) {
+    bookCache.set(key, promise);
+    while (bookCache.size > BOOK_CACHE_LIMIT) {
+        const oldest = bookCache.keys().next().value;
+        bookCache.delete(oldest);
+    }
+}
+
 let globalConfig = {};
 let currentUserId = null;
-let displayedComments = [];
 
 let editor = null;
 
 let uiInitialized = false;
+let inputTabButtons = null;
+let inputTabContents = null;
 
 const BADGE_OPTIONS = {
     baseFontSize: 14,
@@ -27,6 +46,83 @@ const BADGE_OPTIONS = {
         maxWidth: 112.5
     }
 };
+
+const BADGE_LAYOUT_CSS = `
+    :host {
+        display: inline-block;
+        position: relative;
+        flex: 0 0 auto;
+        vertical-align: middle;
+        line-height: 0;
+    }
+
+    .viewport {
+        position: relative;
+        display: block;
+        width: 0;
+        height: 0;
+        overflow: visible;
+    }
+
+    .scaler {
+        position: absolute;
+        top: 0;
+        left: 0;
+        display: block;
+        width: max-content;
+        transform-origin: left top;
+        line-height: normal;
+    }
+
+    .source {
+        display: flow-root;
+        width: max-content;
+    }
+`;
+
+const BADGE_BASE_CSS = `
+    :host {
+        font-family:
+            -apple-system,
+            BlinkMacSystemFont,
+            "Segoe UI",
+            Roboto,
+            sans-serif;
+        font-size: ${BADGE_OPTIONS.baseFontSize}px;
+        line-height: 1.4;
+        color: #fff;
+    }
+
+    .badge {
+        position: relative;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        box-sizing: border-box;
+        padding: 3px 10px;
+        border-radius: 9999px;
+        background: #94a3b8;
+        color: #fff;
+        font-size: inherit;
+        font-weight: 600;
+        line-height: 1.4;
+        white-space: nowrap;
+        vertical-align: middle;
+    }
+
+    .badge__text {
+        position: relative;
+        z-index: 1;
+    }
+
+    .badge-image {
+        display: block;
+        width: auto;
+        height: auto;
+        max-width: none;
+        border: 0;
+    }
+`;
 
 const ICONS = {
     helpful: {
@@ -81,14 +177,16 @@ function getUIElement(id) {
     return ui[id];
 }
 
+const HTML_ESCAPES = {
+    '&': '&amp;',
+    '<': '&lt;',
+    '>': '&gt;',
+    '"': '&quot;',
+    "'": '&#39;'
+};
+
 function escapeHTML(value) {
-    return String(value ?? '').replace(/[&<>"']/g, char => ({
-        '&': '&amp;',
-        '<': '&lt;',
-        '>': '&gt;',
-        '"': '&quot;',
-        "'": '&#39;'
-    }[char]));
+    return String(value ?? '').replace(/[&<>"']/g, char => HTML_ESCAPES[char]);
 }
 
 function formatNumber(value) {
@@ -229,8 +327,9 @@ function showToast(message, type = 'info', duration = 3000) {
         toast.classList.add('hide');
         setTimeout(() => toast.remove(), 280);
     };
-    void toast.offsetWidth;
-    toast.classList.add('show');
+    requestAnimationFrame(() => {
+        if (!closed) toast.classList.add('show');
+    });
     const milliseconds = Number(duration);
     timer = setTimeout(close, Number.isFinite(milliseconds) ? Math.max(0, milliseconds) : 3000);
     toast.addEventListener('click', close);
@@ -293,38 +392,7 @@ class SourceBadge extends HTMLElement {
         this.setAttribute('aria-label', name);
 
         const layoutStyle = document.createElement('style');
-        layoutStyle.textContent = `
-            :host {
-                display: inline-block;
-                position: relative;
-                flex: 0 0 auto;
-                vertical-align: middle;
-                line-height: 0;
-            }
-
-            .viewport {
-                position: relative;
-                display: block;
-                width: 0;
-                height: 0;
-                overflow: visible;
-            }
-
-            .scaler {
-                position: absolute;
-                top: 0;
-                left: 0;
-                display: block;
-                width: max-content;
-                transform-origin: left top;
-                line-height: normal;
-            }
-
-            .source {
-                display: flow-root;
-                width: max-content;
-            }
-        `;
+        layoutStyle.textContent = BADGE_LAYOUT_CSS;
 
         this._viewport = document.createElement('div');
         this._viewport.className = 'viewport';
@@ -339,62 +407,16 @@ class SourceBadge extends HTMLElement {
             mode: 'open'
         });
 
-        const baseStyle = document.createElement('style');
-        baseStyle.textContent = `
-            :host {
-                font-family:
-                    -apple-system,
-                    BlinkMacSystemFont,
-                    "Segoe UI",
-                    Roboto,
-                    sans-serif;
-                font-size: ${BADGE_OPTIONS.baseFontSize}px;
-                line-height: 1.4;
-                color: #fff;
-            }
-
-            .badge {
-                position: relative;
-                display: inline-flex;
-                align-items: center;
-                justify-content: center;
-                box-sizing: border-box;
-                padding: 3px 10px;
-                border-radius: 9999px;
-                background: #94a3b8;
-                color: #fff;
-                font-size: inherit;
-                font-weight: 600;
-                line-height: 1.4;
-                white-space: nowrap;
-                vertical-align: middle;
-            }
-
-            .badge__text {
-                position: relative;
-                z-index: 1;
-            }
-
-            .badge-image {
-                display: block;
-                width: auto;
-                height: auto;
-                max-width: none;
-                border: 0;
-            }
-        `;
-
-        const sourceStyle = document.createElement('style');
-
         const customCSS = typeof badge.badge_css === 'string'
             ? badge.badge_css
             : '';
-        sourceStyle.textContent = customCSS;
 
-        this._sourceRoot.append(
-            baseStyle,
-            sourceStyle
-        );
+        const sourceStyle = document.createElement('style');
+        sourceStyle.textContent = customCSS
+            ? `${BADGE_BASE_CSS}\n${customCSS}`
+            : BADGE_BASE_CSS;
+
+        this._sourceRoot.append(sourceStyle);
 
         const customHTML = typeof badge.badge_html === 'string'
             ? badge.badge_html.trim()
@@ -487,13 +509,14 @@ class SourceBadge extends HTMLElement {
         if (badgeFrame) return;
         badgeFrame = requestAnimationFrame(() => {
             badgeFrame = 0;
-            const fits = Array.from(badgeFits, badge => badge.measure()).filter(Boolean);
+            const styleCache = new WeakMap();
+            const fits = Array.from(badgeFits, badge => badge.measure(styleCache)).filter(Boolean);
             badgeFits.clear();
             for (const fit of fits) fit();
         });
     }
 
-    measure() {
+    measure(styleCache) {
         if (!this._source) return;
         const width = Math.max(
             this._source.offsetWidth,
@@ -517,7 +540,11 @@ class SourceBadge extends HTMLElement {
         const parent = this.parentElement;
 
         if (parent && parent.clientWidth > 0) {
-            const style = getComputedStyle(parent);
+            let style = styleCache?.get(parent);
+            if (!style) {
+                style = getComputedStyle(parent);
+                styleCache?.set(parent, style);
+            }
 
             availableWidth = parent.clientWidth
                 - (parseFloat(style.paddingLeft) || 0)
@@ -620,7 +647,7 @@ async function loadBookCard(
     const cacheKey = bookId;
 
     try {
-        let promise = bookCache.get(cacheKey);
+        let promise = getCachedBook(cacheKey);
         if (!promise) {
             promise = requestJSON(`${baseUrl}/api/novels/${encodeURIComponent(bookId)}/detail`, {
                 headers: createAuthHeaders(userToken)
@@ -628,7 +655,7 @@ async function loadBookCard(
                 if (!result.success || !result.id) throw new Error('数据错误');
                 return result;
             });
-            bookCache.set(cacheKey, promise);
+            setCachedBook(cacheKey, promise);
             promise.catch(() => {
                 if (bookCache.get(cacheKey) === promise) bookCache.delete(cacheKey);
             });
@@ -936,7 +963,6 @@ function fillMarkdown(container, text) {
             pendingCards.push([slot, token]);
         } else {
             slot.className = 'spoiler';
-            bindSpoiler(slot);
         }
     }
     container.replaceChildren(fragment);
@@ -964,45 +990,150 @@ function bindDisclosure(button, panel, mount, onToggle) {
     });
 }
 
-function bindSpoiler(spoiler) {
-    let touch = null;
-    let timer;
-    let suppressClickUntil = 0;
+let spoilerTouch = null;
+let spoilerTimer;
+let spoilerSuppressClickUntil = 0;
 
-    function clearPress() {
-        clearTimeout(timer);
-        touch = null;
-        spoiler.classList.remove('temp-show');
+function clearSpoilerPress() {
+    clearTimeout(spoilerTimer);
+    if (spoilerTouch) {
+        spoilerTouch.spoiler.classList.remove('temp-show');
+        spoilerTouch = null;
     }
+}
 
-    spoiler.addEventListener('touchstart', event => {
-        clearPress();
+function initSpoilerHandling() {
+    document.addEventListener('touchstart', event => {
+        const spoiler = event.target?.closest?.('.spoiler');
+        if (!spoiler) return;
+        clearSpoilerPress();
         if (spoiler.classList.contains('revealed') || event.touches.length !== 1) return;
-        touch = event.changedTouches[0];
-        timer = setTimeout(() => spoiler.classList.add('temp-show'), PRESS_DURATION);
+        const touch = event.changedTouches[0];
+        spoilerTouch = { spoiler, touch };
+        spoilerTimer = setTimeout(() => spoiler.classList.add('temp-show'), PRESS_DURATION);
     }, { passive: true });
-    spoiler.addEventListener('touchmove', event => {
-        if (!touch) return;
-        const current = Array.from(event.touches).find(point => point.identifier === touch.identifier);
+
+    document.addEventListener('touchmove', event => {
+        if (!spoilerTouch) return;
+        const current = Array.from(event.touches).find(
+            point => point.identifier === spoilerTouch.touch.identifier
+        );
         if (!current || event.touches.length !== 1 ||
-            Math.hypot(current.clientX - touch.clientX, current.clientY - touch.clientY) > MOVE_THRESHOLD) {
-            clearPress();
+            Math.hypot(
+                current.clientX - spoilerTouch.touch.clientX,
+                current.clientY - spoilerTouch.touch.clientY
+            ) > MOVE_THRESHOLD) {
+            clearSpoilerPress();
         }
     }, { passive: true });
-    spoiler.addEventListener('touchend', event => {
-        if (!touch) return;
+
+    document.addEventListener('touchend', event => {
+        if (!spoilerTouch) return;
+        const spoiler = spoilerTouch.spoiler;
         const wasHeld = spoiler.classList.contains('temp-show');
-        clearPress();
+        clearSpoilerPress();
         if (!wasHeld) return;
         if (event.cancelable) event.preventDefault();
-        suppressClickUntil = Date.now() + 500;
+        spoilerSuppressClickUntil = Date.now() + 500;
     }, { passive: false });
-    spoiler.addEventListener('touchcancel', clearPress, { passive: true });
-    spoiler.addEventListener('click', event => {
+
+    document.addEventListener('touchcancel', () => {
+        if (spoilerTouch) clearSpoilerPress();
+    }, { passive: true });
+
+    document.addEventListener('click', event => {
+        const spoiler = event.target?.closest?.('.spoiler');
+        if (!spoiler) return;
         if (spoiler.classList.contains('revealed')) return;
         event.preventDefault();
-        if (Date.now() >= suppressClickUntil) spoiler.classList.add('revealed');
+        if (Date.now() >= spoilerSuppressClickUntil) spoiler.classList.add('revealed');
     });
+}
+
+function initCommentActionsDelegation() {
+    const list = getUIElement('commentsList');
+    if (!list) return;
+
+    list.addEventListener('click', event => {
+        const target = event.target;
+        const item = target.closest('.comment-item, .reply-item');
+        if (!item) return;
+
+        const replyButton = target.closest('.reply-btn');
+        if (replyButton) {
+            openInputPanel('reply', item.dataset.root, item.dataset.authorName);
+            return;
+        }
+
+        const deleteButton = target.closest('.delete');
+        if (deleteButton) {
+            deleteEntry(
+                item.dataset.id,
+                item.dataset.root,
+                item.dataset.isReply === 'true',
+                deleteButton
+            );
+            return;
+        }
+
+        const blockButton = target.closest('.block-btn');
+        if (blockButton) {
+            blockUser(item.dataset.authorId, item.dataset.authorName, blockButton);
+            return;
+        }
+
+        const statButton = target.closest('.stat-item');
+        if (statButton) {
+            const reaction = statButton.classList.contains('helpful')
+                ? 'helpful'
+                : 'not_helpful';
+            handleReaction(item, statButton, reaction);
+        }
+    });
+}
+
+async function handleReaction(item, button, reaction) {
+    if (button.disabled) return;
+    const config = globalConfig;
+    if (!config.userToken) {
+        showToast('请先登录后再进行操作', 'error');
+        return;
+    }
+
+    const buttons = {
+        helpful: item.querySelector('.stat-item.helpful'),
+        not_helpful: item.querySelector('.stat-item.not-helpful')
+    };
+    for (const control of Object.values(buttons)) control.disabled = true;
+
+    const isReply = item.dataset.isReply === 'true';
+    const path = isReply
+        ? `${encodeURIComponent(item.dataset.root)}/replies/${encodeURIComponent(item.dataset.id)}`
+        : encodeURIComponent(item.dataset.id);
+
+    try {
+        const result = await requestJSON(`${config.baseUrl}/api/comments/${path}/reactions`, {
+            method: 'POST',
+            headers: { ...createAuthHeaders(config.userToken), 'Content-Type': 'application/json' },
+            body: JSON.stringify({ reaction_type: reaction })
+        });
+        if (!result.success || !result.counts) throw new Error(result.message || '操作失败');
+        const serverReactions = Array.isArray(result.userReactions) ? result.userReactions : result.user_reactions;
+        for (const [type, control] of Object.entries(buttons)) {
+            const wasActive = control.classList.contains('active');
+            const active = Array.isArray(serverReactions)
+                ? serverReactions.includes(type)
+                : type === reaction ? !wasActive : wasActive;
+            control.classList.toggle('active', active);
+            control.setAttribute('aria-pressed', String(active));
+            control.innerHTML = `${active ? ICONS[type].filled : ICONS[type].outline}
+                <span class="count">${Number(result.counts[type]) || 0}</span>`;
+        }
+    } catch (error) {
+        if (item.isConnected) showToast('操作失败: ' + error.message, 'error');
+    } finally {
+        for (const control of Object.values(buttons)) control.disabled = false;
+    }
 }
 
 function renderComment(comment, rootId = null) {
@@ -1014,19 +1145,44 @@ function renderComment(comment, rootId = null) {
     const avatarUrl = safeImageUrl(comment.authorAvatar);
     const frameUrl = safeImageUrl(comment.authorAvatarFrame);
 
-    const avatarClass = isReply ? 'reply-avatar' : 'user-avatar';
-    const avatarContainerClass = isReply ? 'reply-avatar-container' : 'user-avatar-container';
-    const infoClass = isReply ? 'reply-info' : 'user-info';
-    const authorClass = isReply ? 'reply-author' : 'comment-author';
-    const timeClass = isReply ? 'reply-time' : 'comment-time';
-    const headerClass = isReply ? 'reply-header' : 'comment-header';
+    const variants = isReply ? {
+        item: 'reply-item',
+        avatar: 'reply-avatar',
+        avatarContainer: 'reply-avatar-container',
+        avatarFrame: 'reply-avatar-frame',
+        info: 'reply-info',
+        author: 'reply-author',
+        time: 'reply-time',
+        header: 'reply-header',
+        badgesSection: 'reply-badges-section',
+        badgesContainer: 'reply-badges-container',
+        stats: 'reply-stats',
+        actions: 'reply-actions',
+        content: 'reply-content',
+        deleteButton: 'delete-reply-btn'
+    } : {
+        item: 'comment-item',
+        avatar: 'user-avatar',
+        avatarContainer: 'user-avatar-container',
+        avatarFrame: 'avatar-frame',
+        info: 'user-info',
+        author: 'comment-author',
+        time: 'comment-time',
+        header: 'comment-header',
+        badgesSection: 'badges-section',
+        badgesContainer: 'badges-container',
+        stats: 'comment-stats',
+        actions: 'comment-actions',
+        content: 'comment-content',
+        deleteButton: 'delete-comment-btn'
+    };
 
     const avatarContent = avatarUrl
         ? `<img loading="lazy" decoding="async" src="${escapeHTML(avatarUrl)}" alt="${escapeHTML(authorName)}">`
         : escapeHTML(initial);
 
     const frameHTML = frameUrl
-        ? `<img loading="lazy" decoding="async" src="${escapeHTML(frameUrl)}" class="${isReply ? 'reply-avatar-frame' : 'avatar-frame'}" alt="">`
+        ? `<img loading="lazy" decoding="async" src="${escapeHTML(frameUrl)}" class="${variants.avatarFrame}" alt="">`
         : '';
 
     const blockHTML = !isOwnComment && currentUserId !== null && comment.authorId != null
@@ -1040,8 +1196,8 @@ function renderComment(comment, rootId = null) {
             .map(badge => renderSourceBadge(badge, isReply))
             .join('');
         badgesHTML = `
-            <div class="${isReply ? 'reply-badges-section' : 'badges-section'}">
-                <div class="${isReply ? 'reply-badges-container' : 'badges-container'}">
+            <div class="${variants.badgesSection}">
+                <div class="${variants.badgesContainer}">
                     ${badgeItems}
                 </div>
             </div>
@@ -1053,7 +1209,7 @@ function renderComment(comment, rootId = null) {
     const notHelpfulActive = reactions.includes('not_helpful');
 
     const statsHTML = `
-        <div class="${isReply ? 'reply-stats' : 'comment-stats'}">
+        <div class="${variants.stats}">
             <button class="stat-item helpful ${helpfulActive ? 'active' : ''}" type="button" aria-label="有帮助" aria-pressed="${helpfulActive}">
                 ${helpfulActive ? ICONS.helpful.filled : ICONS.helpful.outline}
                 <span class="count">${Number(comment.helpfulCount) || 0}</span>
@@ -1070,11 +1226,11 @@ function renderComment(comment, rootId = null) {
         : '';
 
     const deleteHTML = isOwnComment
-        ? `<button class="action-btn delete ${isReply ? 'delete-reply-btn' : 'delete-comment-btn'}" type="button">🗑️ 删除</button>`
+        ? `<button class="action-btn delete ${variants.deleteButton}" type="button">🗑️ 删除</button>`
         : '';
 
     const actionsHTML = `
-        <div class="${isReply ? 'reply-actions' : 'comment-actions'}">
+        <div class="${variants.actions}">
             <div class="action-btns-group">
                 <button class="action-btn reply-btn" type="button">💬 回复</button>
                 ${deleteHTML}
@@ -1085,41 +1241,38 @@ function renderComment(comment, rootId = null) {
 
     const template = document.createElement('template');
     template.innerHTML = `
-        <article class="${isReply ? 'reply-item' : 'comment-item'}">
+        <article
+            class="${variants.item}"
+            data-id="${escapeHTML(comment.id ?? '')}"
+            data-root="${escapeHTML(currentRootId ?? '')}"
+            data-is-reply="${isReply}"
+            ${comment.authorId != null ? `data-author-id="${escapeHTML(comment.authorId)}"` : ''}
+            data-author-name="${escapeHTML(authorName)}"
+        >
             ${replyToHTML}
-            <div class="${headerClass}">
-                <div class="${avatarContainerClass}">
-                    <div class="${avatarClass}${avatarUrl ? ' has-image' : ''}">
+            <div class="${variants.header}">
+                <div class="${variants.avatarContainer}">
+                    <div class="${variants.avatar}${avatarUrl ? ' has-image' : ''}">
                         ${avatarContent}
                     </div>
                     ${frameHTML}
                 </div>
-                <div class="${infoClass}">
+                <div class="${variants.info}">
                     <div class="author-line">
-                        <span class="${authorClass}">${escapeHTML(authorName)}</span>
+                        <span class="${variants.author}">${escapeHTML(authorName)}</span>
                         ${blockHTML}
                     </div>
-                    <span class="${timeClass}">${escapeHTML(comment.createdAt || '')}</span>
+                    <span class="${variants.time}">${escapeHTML(comment.createdAt || '')}</span>
                 </div>
             </div>
             ${badgesHTML}
-            <div class="${isReply ? 'reply-content' : 'comment-content'}"></div>
+            <div class="${variants.content}"></div>
             ${actionsHTML}
         </article>
     `;
 
     const item = template.content.firstElementChild;
-    item.querySelector('.reply-btn').addEventListener('click', () => {
-        openInputPanel('reply', currentRootId, authorName);
-    });
-    item.querySelector('.delete')?.addEventListener('click', event => {
-        deleteEntry(comment.id, currentRootId, isReply, event.currentTarget);
-    });
-    item.querySelector('.block-btn')?.addEventListener('click', event => {
-        blockUser(comment.authorId, authorName, event.currentTarget);
-    });
-    bindReactions(item, comment, currentRootId, isReply);
-    fillMarkdown(item.querySelector(isReply ? '.reply-content' : '.comment-content'), comment.content);
+    fillMarkdown(item.querySelector(`.${variants.content}`), comment.content);
     appendReplies(item, comment.replies, currentRootId, isReply);
     return item;
 }
@@ -1231,12 +1384,13 @@ async function loadMoreComments(state = review) {
         if (data.success === false) throw new Error(data.message || '加载失败');
 
         const comments = Array.isArray(data.comments) ? data.comments : [];
-        const items = comments.map(comment => renderComment(comment));
-        if (items.length) {
+        if (comments.length) {
+            const fragment = document.createDocumentFragment();
+            for (const comment of comments) fragment.append(renderComment(comment));
             if (page === 1 || list.firstElementChild?.classList.contains('no-comments')) {
-                list.replaceChildren(...items);
+                list.replaceChildren(fragment);
             } else {
-                list.append(...items);
+                list.append(fragment);
             }
         } else if (page === 1) {
             list.innerHTML = '<div class="no-comments"><div class="no-comments-icon">💬</div><div class="no-comments-text">暂无评论</div></div>';
@@ -1447,21 +1601,22 @@ function initMarkdownShortcuts() {
 }
 
 function setInputTab(tab) {
-    document.querySelectorAll('.input-tab-btn')
-        .forEach(button => {
-            button.classList.toggle(
-                'active',
-                button.dataset.tab === tab
-            );
-        });
+    inputTabButtons ??= document.querySelectorAll('.input-tab-btn');
+    inputTabContents ??= document.querySelectorAll('.input-tab-content');
 
-    document.querySelectorAll('.input-tab-content')
-        .forEach(content => {
-            content.classList.toggle(
-                'active',
-                content.dataset.tabContent === tab
-            );
-        });
+    inputTabButtons.forEach(button => {
+        button.classList.toggle(
+            'active',
+            button.dataset.tab === tab
+        );
+    });
+
+    inputTabContents.forEach(content => {
+        content.classList.toggle(
+            'active',
+            content.dataset.tabContent === tab
+        );
+    });
 
     getUIElement('markdownShortcuts')
         .classList.toggle('hidden', tab === 'preview');
@@ -1578,19 +1733,19 @@ function initInputPanel() {
     inputCancel.addEventListener('click', closeInputPanel);
     inputSubmit.addEventListener('click', submitInput);
 
-    document.querySelectorAll('.input-tab-btn')
-        .forEach(button => {
-            button.addEventListener('click', () => {
-                const tab = button.dataset.tab;
-                setInputTab(tab);
-                if (tab === 'preview') {
-                    inputField.blur();
-                    fillMarkdown(inputPreview, inputField.value);
-                } else {
-                    inputPreview.replaceChildren();
-                }
-            });
+    inputTabButtons ??= document.querySelectorAll('.input-tab-btn');
+    inputTabButtons.forEach(button => {
+        button.addEventListener('click', () => {
+            const tab = button.dataset.tab;
+            setInputTab(tab);
+            if (tab === 'preview') {
+                inputField.blur();
+                fillMarkdown(inputPreview, inputField.value);
+            } else {
+                inputPreview.replaceChildren();
+            }
         });
+    });
 
     initMarkdownShortcuts();
 }
@@ -1621,50 +1776,6 @@ async function deleteEntry(id, parentCommentId, isReply, button) {
         if (config === globalConfig) showToast('删除失败: ' + error.message, 'error');
     } finally {
         button.disabled = false;
-    }
-}
-
-function bindReactions(item, comment, rootId, isReply) {
-    const buttons = {
-        helpful: item.querySelector('.stat-item.helpful'),
-        not_helpful: item.querySelector('.stat-item.not-helpful')
-    };
-    const path = isReply
-        ? `${encodeURIComponent(rootId)}/replies/${encodeURIComponent(comment.id)}`
-        : encodeURIComponent(comment.id);
-    for (const [reaction, button] of Object.entries(buttons)) {
-        button.addEventListener('click', async () => {
-            const config = globalConfig;
-            if (button.disabled) return;
-            if (!config.userToken) {
-                showToast('请先登录后再进行操作', 'error');
-                return;
-            }
-            for (const control of Object.values(buttons)) control.disabled = true;
-            try {
-                const result = await requestJSON(`${config.baseUrl}/api/comments/${path}/reactions`, {
-                    method: 'POST',
-                    headers: { ...createAuthHeaders(config.userToken), 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ reaction_type: reaction })
-                });
-                if (!result.success || !result.counts) throw new Error(result.message || '操作失败');
-                const serverReactions = Array.isArray(result.userReactions) ? result.userReactions : result.user_reactions;
-                for (const [type, control] of Object.entries(buttons)) {
-                    const wasActive = control.classList.contains('active');
-                    const active = Array.isArray(serverReactions)
-                        ? serverReactions.includes(type)
-                        : type === reaction ? !wasActive : wasActive;
-                    control.classList.toggle('active', active);
-                    control.setAttribute('aria-pressed', String(active));
-                    control.innerHTML = `${active ? ICONS[type].filled : ICONS[type].outline}
-                        <span class="count">${Number(result.counts[type]) || 0}</span>`;
-                }
-            } catch (error) {
-                if (item.isConnected) showToast('操作失败: ' + error.message, 'error');
-            } finally {
-                for (const control of Object.values(buttons)) control.disabled = false;
-            }
-        });
     }
 }
 
@@ -1776,6 +1887,8 @@ function initComments(config) {
     if (!uiInitialized) {
         uiInitialized = true;
 
+        initSpoilerHandling();
+        initCommentActionsDelegation();
         initFabMenu();
         initImageViewer();
         initInputPanel();
